@@ -1,0 +1,6 @@
+[package]
+name = "fleetr-agent"
+version = "0.0.0"
+edition = "2021"
+description = "Node agent: pod sync loop, node lease renewal."
+publish = false
