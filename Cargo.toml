@@ -4,3 +4,6 @@ version = "0.0.0"
 edition = "2021"
 description = "Node agent: pod sync loop, node lease renewal."
 publish = false
+
+[dependencies]
+fleetr-api = { git = "https://github.com/fleetr-project/fleetr-api", branch = "main" }
