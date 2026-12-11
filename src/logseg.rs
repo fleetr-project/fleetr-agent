@@ -30,6 +30,13 @@ pub enum LogError {
         segment: PathBuf,
         pos: u64,
     },
+    /// Two listed segments are not contiguous: the one before `found` ends at
+    /// `expected`. Retention only deletes the oldest segments, so this means
+    /// a segment file was missing from the directory listing.
+    Gap {
+        expected: u64,
+        found: u64,
+    },
     /// A Pod or container name that is not a safe single path component.
     BadName(String),
     Runtime(RuntimeError),
@@ -139,19 +146,49 @@ impl SegmentWriter {
 /// `(offset, payload)`. Offsets already deleted by retention are skipped, so
 /// the first returned offset can be greater than `from`. Safe to call while a
 /// writer appends: a record still being written is not returned yet.
+///
+/// The result is always a gapless run of offsets. A directory listing that
+/// races with segment creation can miss an existing file (seen on ext4 under
+/// load), which would show up as a hole between two listed segments; the
+/// listing is then retried, and [`LogError::Gap`] is returned if it persists.
 pub fn read_from(dir: &Path, from: u64) -> Result<Vec<(u64, Vec<u8>)>, LogError> {
-    let segs = segments(dir)?;
+    const ATTEMPTS: usize = 5;
+    let mut last = None;
+    for _ in 0..ATTEMPTS {
+        match read_listing(&segments(dir)?, from) {
+            Err(gap @ LogError::Gap { .. }) => last = Some(gap),
+            r => return r,
+        }
+    }
+    Err(last.expect("ATTEMPTS > 0"))
+}
+
+/// [`read_from`] over one directory listing, without retrying.
+fn read_listing(segs: &[(u64, PathBuf)], from: u64) -> Result<Vec<(u64, Vec<u8>)>, LogError> {
     let mut out = Vec::new();
+    // Offset the next read segment must start at, if a segment was read before it.
+    let mut expect: Option<u64> = None;
     for (i, (base, path)) in segs.iter().enumerate() {
         let newer = segs.get(i + 1).map(|(b, _)| *b);
         if newer.is_some_and(|b| b <= from) {
             continue;
         }
         let bytes = match fs::read(path) {
-            // Deleted by retention since we listed it.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            // Deleted by retention since we listed it, so everything read so
+            // far is older still: drop it to keep the result gapless.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                out.clear();
+                expect = None;
+                continue;
+            }
             r => r?,
         };
+        if let Some(e) = expect.filter(|e| e != base) {
+            return Err(LogError::Gap {
+                expected: e,
+                found: *base,
+            });
+        }
         let (recs, valid) = parse(&bytes, path)?;
         // A newer segment existed when we listed, so this one was complete.
         if newer.is_some() && valid != bytes.len() as u64 {
@@ -160,6 +197,7 @@ pub fn read_from(dir: &Path, from: u64) -> Result<Vec<(u64, Vec<u8>)>, LogError>
                 pos: valid,
             });
         }
+        expect = Some(base + recs.len() as u64);
         out.extend((*base..).zip(recs).filter(|(o, _)| *o >= from));
     }
     Ok(out)
@@ -469,6 +507,41 @@ mod tests {
         }
         writer.join().unwrap();
         assert_eq!(read_from(&d, N).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn a_listing_with_a_hole_is_a_gap() {
+        let d = tmp("hole");
+        let mut w = SegmentWriter::open(&d, BIG).unwrap();
+        for i in 0..9 {
+            w.append(&rec(i)).unwrap();
+        }
+        let mut segs = segments(&d).unwrap();
+        assert!(segs.len() >= 3, "{segs:?}");
+        let full = read_listing(&segs, 0).unwrap();
+        assert_eq!(
+            full.iter().map(|(o, _)| *o).collect::<Vec<_>>(),
+            (0..9).collect::<Vec<_>>()
+        );
+        let missing = segs.remove(1);
+        let (b1, b2) = (missing.0, segs[1].0);
+        assert!(matches!(
+            read_listing(&segs, 0),
+            Err(LogError::Gap { expected, found }) if expected == b1 && found == b2
+        ));
+        // The hole is still detected when reading starts inside the missing segment.
+        assert!(matches!(read_listing(&segs, b1), Err(LogError::Gap { .. })));
+        // A hole entirely before `from` does not matter.
+        assert_eq!(
+            read_listing(&segs, b2).unwrap(),
+            read_listing(&segments(&d).unwrap(), b2).unwrap()
+        );
+        // A segment deleted after listing drops the older prefix instead of leaving a hole.
+        let segs = segments(&d).unwrap();
+        fs::remove_file(&segs[1].1).unwrap();
+        let got = read_listing(&segs, 0).unwrap();
+        assert_eq!(got.first().map(|(o, _)| *o), Some(segs[2].0));
+        assert_eq!(got.len() as u64, 9 - segs[2].0);
     }
 
     #[test]
