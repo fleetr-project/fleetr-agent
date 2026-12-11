@@ -59,7 +59,9 @@ pub trait ContainerRuntime {
     /// Stop the container if running and remove it.
     fn stop(&mut self, key: &ContainerKey) -> Result<(), RuntimeError>;
     fn list(&self) -> Vec<RunningContainer>;
-    fn logs(&self, key: &ContainerKey) -> Result<Vec<u8>, RuntimeError>;
+    /// Drain the container's stdout/stderr produced since the last call
+    /// (empty if none). [`crate::logseg::PodLogs::pump`] stores it.
+    fn take_output(&mut self, key: &ContainerKey) -> Result<Vec<u8>, RuntimeError>;
 }
 
 /// Compute the operations that make this Node's containers match its Pods.
@@ -138,6 +140,11 @@ pub mod fake {
     }
 
     impl FakeRuntime {
+        /// Simulate the container writing to stdout/stderr.
+        pub fn emit(&mut self, key: &ContainerKey, bytes: &[u8]) {
+            self.logs.entry(key.clone()).or_default().extend(bytes);
+        }
+
         /// Simulate the container's process exiting.
         pub fn exit(&mut self, key: &ContainerKey, code: i32) {
             if let Some(c) = self.containers.get_mut(key) {
@@ -178,11 +185,11 @@ pub mod fake {
             self.containers.values().cloned().collect()
         }
 
-        fn logs(&self, key: &ContainerKey) -> Result<Vec<u8>, RuntimeError> {
-            self.logs
-                .get(key)
-                .cloned()
-                .ok_or_else(|| RuntimeError::NotFound(key.clone()))
+        fn take_output(&mut self, key: &ContainerKey) -> Result<Vec<u8>, RuntimeError> {
+            if !self.containers.contains_key(key) {
+                return Err(RuntimeError::NotFound(key.clone()));
+            }
+            Ok(self.logs.remove(key).unwrap_or_default())
         }
     }
 }
@@ -256,7 +263,7 @@ mod tests {
             })
             .collect();
         assert_eq!(started, vec![key("mine", "a"), key("mine", "b")]);
-        assert_eq!(rt.logs(&key("mine", "a")).unwrap(), b"started img\n");
+        assert_eq!(rt.take_output(&key("mine", "a")).unwrap(), b"started img\n");
     }
 
     #[test]
