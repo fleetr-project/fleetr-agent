@@ -219,6 +219,7 @@ mod tests {
             spec: PodSpec {
                 containers,
                 node_name: node.map(Into::into),
+                ..Default::default()
             },
             status: PodStatus::default(),
         }
