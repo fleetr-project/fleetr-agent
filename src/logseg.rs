@@ -62,6 +62,10 @@ pub struct SegmentWriter {
     file: File,
     size: u64,
     next: u64,
+    /// Test seam: when set, the next record write stores only this many bytes
+    /// and fails, like ENOSPC in the middle of `write_all`.
+    #[cfg(test)]
+    fail_after: Option<usize>,
 }
 
 impl SegmentWriter {
@@ -87,6 +91,8 @@ impl SegmentWriter {
             file,
             size: valid,
             next: base + recs.len() as u64,
+            #[cfg(test)]
+            fail_after: None,
         })
     }
 
@@ -118,10 +124,25 @@ impl SegmentWriter {
         buf.extend_from_slice(&crc32(payload).to_le_bytes());
         buf.extend_from_slice(payload);
         // One write per record, so a reader sees either a whole or a short record.
-        self.file.write_all(&buf)?;
+        if let Err(e) = self.write_record(&buf) {
+            // write_all may have stored part of the record. Cut it off so the
+            // next append does not bury it in the middle of the segment. If
+            // the truncate fails too, the write error is still the one reported.
+            let _ = self.file.set_len(self.size);
+            return Err(e.into());
+        }
         self.size += rec;
         self.next += 1;
         self.enforce_total()
+    }
+
+    fn write_record(&mut self, buf: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(n) = self.fail_after.take() {
+            self.file.write_all(&buf[..n.min(buf.len())])?;
+            return Err(io::Error::other("injected short write"));
+        }
+        self.file.write_all(buf)
     }
 
     fn enforce_total(&mut self) -> Result<(), LogError> {
@@ -358,6 +379,47 @@ mod tests {
 
     fn rec(i: u64) -> Vec<u8> {
         format!("record {i:03}").into_bytes()
+    }
+
+    #[test]
+    fn failed_append_leaves_no_partial_record() {
+        let d = tmp("failed-append");
+        let mut w = SegmentWriter::open(
+            &d,
+            Caps {
+                segment_bytes: 1 << 20,
+                total_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+        w.append(&rec(0)).unwrap();
+        w.fail_after = Some(5);
+        assert!(matches!(w.append(&rec(1)), Err(LogError::Io(_))));
+        assert_eq!(w.next_offset(), 1);
+        w.append(&rec(1)).unwrap();
+        w.append(&rec(2)).unwrap();
+        let got = read_from(&d, 0).unwrap();
+        let want: Vec<_> = (0..3).map(|i| (i, rec(i))).collect();
+        assert_eq!(got, want);
+        // A fresh writer sees the same stream.
+        assert_eq!(SegmentWriter::open(&d, BIG).unwrap().next_offset(), 3);
+    }
+
+    #[test]
+    fn failed_append_leaves_no_partial_record_after_rotation() {
+        let d = tmp("failed-append-rot");
+        let mut w = SegmentWriter::open(&d, BIG).unwrap();
+        for i in 0..4 {
+            w.append(&rec(i)).unwrap();
+        }
+        // The next record does not fit, so it rotates and then fails mid-write.
+        w.fail_after = Some(3);
+        assert!(w.append(&rec(4)).is_err());
+        w.append(&rec(4)).unwrap();
+        w.append(&rec(5)).unwrap();
+        let got = read_from(&d, 0).unwrap();
+        let want: Vec<_> = (0..6).map(|i| (i, rec(i))).collect();
+        assert_eq!(got, want);
     }
 
     #[test]
