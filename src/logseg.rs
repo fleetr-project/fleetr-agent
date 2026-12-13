@@ -66,7 +66,8 @@ pub struct SegmentWriter {
 
 impl SegmentWriter {
     /// Open `dir` (created if missing), dropping a torn tail of the newest
-    /// segment. Fails with `Corrupt` if the newest segment has a bad CRC.
+    /// segment. Fails with `Corrupt` if a record of the newest segment other than
+    /// its last has a bad CRC.
     pub fn open(dir: &Path, caps: Caps) -> Result<Self, LogError> {
         fs::create_dir_all(dir)?;
         let (base, path) = match segments(dir)?.pop() {
@@ -77,7 +78,7 @@ impl SegmentWriter {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             r => r?,
         };
-        let (recs, valid) = parse(&bytes, &path)?;
+        let (recs, valid) = parse(&bytes, &path, true)?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         file.set_len(valid)?;
         Ok(SegmentWriter {
@@ -189,7 +190,7 @@ fn read_listing(segs: &[(u64, PathBuf)], from: u64) -> Result<Vec<(u64, Vec<u8>)
                 found: *base,
             });
         }
-        let (recs, valid) = parse(&bytes, path)?;
+        let (recs, valid) = parse(&bytes, path, newer.is_none())?;
         // A newer segment existed when we listed, so this one was complete.
         if newer.is_some() && valid != bytes.len() as u64 {
             return Err(LogError::Corrupt {
@@ -204,11 +205,15 @@ fn read_listing(segs: &[(u64, PathBuf)], from: u64) -> Result<Vec<(u64, Vec<u8>)
 }
 
 /// Parse whole records, returning them and the byte length they cover. Stops
-/// at an incomplete or zero-length record (torn tail).
+/// at an incomplete or zero-length record (torn tail). In the `newest`
+/// segment a CRC mismatch on the last record (the one ending at the end of
+/// the file) is also a torn tail: without fsync a crash can persist the
+/// length header but not the payload. A mismatch on a record followed by more
+/// bytes, or in an older segment, is `Corrupt`.
 // shortcut: a corrupted length field in the newest segment looks like a torn
 // tail and the writer truncates the records after it; add a per-record magic
 // or a trailing length if that matters.
-fn parse(bytes: &[u8], path: &Path) -> Result<(Vec<Vec<u8>>, u64), LogError> {
+fn parse(bytes: &[u8], path: &Path, newest: bool) -> Result<(Vec<Vec<u8>>, u64), LogError> {
     let mut pos = 0;
     let mut recs = Vec::new();
     while bytes.len() - pos >= HEADER {
@@ -220,6 +225,9 @@ fn parse(bytes: &[u8], path: &Path) -> Result<(Vec<Vec<u8>>, u64), LogError> {
         }
         let payload = &bytes[pos + HEADER..end];
         if crc32(payload) != crc {
+            if newest && end == bytes.len() {
+                break;
+            }
             return Err(LogError::Corrupt {
                 segment: path.to_path_buf(),
                 pos: pos as u64,
@@ -424,6 +432,72 @@ mod tests {
             SegmentWriter::open(&d, BIG),
             Err(LogError::Corrupt { .. })
         ));
+    }
+
+    #[test]
+    fn crc_mismatch_on_last_record_is_a_torn_tail() {
+        let d = tmp("crc-tail");
+        let mut w = SegmentWriter::open(&d, BIG).unwrap();
+        w.append(b"aaaa").unwrap();
+        w.append(b"bbbb").unwrap();
+        drop(w);
+        let (_, p) = segments(&d).unwrap().pop().unwrap();
+        let mut b = fs::read(&p).unwrap();
+        let n = b.len();
+        b[n - 4..].fill(0);
+        fs::write(&p, b).unwrap();
+        assert_eq!(read_from(&d, 0).unwrap(), vec![(0, b"aaaa".to_vec())]);
+        let mut w = SegmentWriter::open(&d, BIG).unwrap();
+        assert_eq!(w.next_offset(), 1);
+        w.append(b"cccc").unwrap();
+        assert_eq!(
+            read_from(&d, 0).unwrap(),
+            vec![(0, b"aaaa".to_vec()), (1, b"cccc".to_vec())]
+        );
+    }
+
+    #[test]
+    fn crc_mismatch_before_the_last_record_or_in_an_older_segment_is_corrupt() {
+        // Mid-segment: the bad record is followed by another one.
+        let d = tmp("crc-mid");
+        let mut w = SegmentWriter::open(&d, BIG).unwrap();
+        w.append(b"aaaa").unwrap();
+        w.append(b"bbbb").unwrap();
+        drop(w);
+        let (_, p) = segments(&d).unwrap().pop().unwrap();
+        let mut b = fs::read(&p).unwrap();
+        b[HEADER] ^= 1;
+        fs::write(&p, b).unwrap();
+        assert!(matches!(
+            read_from(&d, 0),
+            Err(LogError::Corrupt { pos: 0, .. })
+        ));
+        assert!(matches!(
+            SegmentWriter::open(&d, BIG),
+            Err(LogError::Corrupt { .. })
+        ));
+        // Older segment: its last record is bad, but a newer segment exists.
+        let d = tmp("crc-old");
+        let mut w = SegmentWriter::open(
+            &d,
+            Caps {
+                segment_bytes: 20,
+                total_bytes: 1 << 20,
+            },
+        )
+        .unwrap();
+        for i in 0..3 {
+            w.append(&rec(i)).unwrap();
+        }
+        drop(w);
+        let segs = segments(&d).unwrap();
+        assert!(segs.len() > 1);
+        let (_, first) = &segs[0];
+        let mut b = fs::read(first).unwrap();
+        let n = b.len();
+        b[n - 1] ^= 1;
+        fs::write(first, b).unwrap();
+        assert!(matches!(read_from(&d, 0), Err(LogError::Corrupt { .. })));
     }
 
     #[test]
