@@ -72,6 +72,13 @@ pub trait ContainerRuntime {
 /// and wanted containers that are not kept are started. An exited container
 /// or a changed spec therefore yields `Stop` then `Start` (a restart).
 ///
+/// `running` may hold several entries for one key (a runtime listing glitch or
+/// a restart race). Stops are de-duplicated by key, so a key is stopped at
+/// most once per pass. If one duplicate is `Running` with the wanted spec and
+/// another has exited, the key still gets a single `Stop` and no `Start` in
+/// this pass (the kept entry suppresses the start); it converges on the next
+/// tick, when the runtime no longer lists the key.
+///
 /// Output is deterministic: all stops first (frees resources and keys), then
 /// all starts, each group sorted by key.
 // shortcut: restart policy is always "Always" and any spec change (probes
@@ -239,6 +246,44 @@ mod tests {
         assert_eq!(apply(rt, ops.clone()), vec![]);
         assert_eq!(plan(NODE, pods, &rt.list()), vec![]);
         ops
+    }
+
+    fn rc(k: ContainerKey, spec: Container, state: ContainerState) -> RunningContainer {
+        RunningContainer {
+            key: k,
+            spec,
+            state,
+        }
+    }
+
+    #[test]
+    fn duplicate_runtime_entries_stop_once() {
+        let pods = vec![pod("p", Some(NODE), vec![c("a", "new")])];
+        let k = key("p", "a");
+
+        // Stale running entry plus an exited one: one Stop, then one Start.
+        let running = vec![
+            rc(k.clone(), c("a", "old"), ContainerState::Running),
+            rc(k.clone(), c("a", "old"), ContainerState::Exited { code: 1 }),
+        ];
+        assert_eq!(
+            plan(NODE, &pods, &running),
+            vec![
+                Op::Stop(k.clone()),
+                Op::Start {
+                    key: k.clone(),
+                    spec: c("a", "new")
+                }
+            ]
+        );
+
+        // One matching Running entry and one exited duplicate: a single Stop
+        // and no Start in this pass (converges on the next tick).
+        let running = vec![
+            rc(k.clone(), c("a", "new"), ContainerState::Running),
+            rc(k.clone(), c("a", "new"), ContainerState::Exited { code: 1 }),
+        ];
+        assert_eq!(plan(NODE, &pods, &running), vec![Op::Stop(k)]);
     }
 
     #[test]
