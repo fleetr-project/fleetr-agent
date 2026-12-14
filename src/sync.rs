@@ -119,6 +119,19 @@ pub fn plan(node: &str, pods: &[Pod], running: &[RunningContainer]) -> Vec<Op> {
     ops
 }
 
+/// The plan while the Node lease cannot be proven fresh (see
+/// [`crate::lease::LeaseRenewer::fenced`]): stop every container the runtime
+/// lists, running or exited, and start nothing. Like [`plan`] it is pure and
+/// level-triggered; a failed `Stop` is planned again next tick. Stops are
+/// de-duplicated by key and sorted. Once the lease is back, [`plan`] starts
+/// the wanted containers from scratch.
+pub fn plan_fenced(running: &[RunningContainer]) -> Vec<Op> {
+    let mut keys: Vec<&ContainerKey> = running.iter().map(|r| &r.key).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter().map(|k| Op::Stop(k.clone())).collect()
+}
+
 /// Execute `ops` in order against `rt`, continuing past failures. Returns the
 /// failed ops with their errors; the next [`plan`] retries them.
 pub fn apply(rt: &mut impl ContainerRuntime, ops: Vec<Op>) -> Vec<(Op, RuntimeError)> {
@@ -254,6 +267,45 @@ mod tests {
             spec,
             state,
         }
+    }
+
+    #[test]
+    fn fenced_plan_stops_everything_and_starts_nothing() {
+        let pods = vec![
+            pod("p", Some(NODE), vec![c("a", "img"), c("b", "img")]),
+            pod("q", Some(NODE), vec![c("x", "img")]),
+        ];
+        let mut rt = FakeRuntime::default();
+        sync(&mut rt, &pods);
+        rt.exit(&key("q", "x"), 1); // exited but still registered
+        let ops = plan_fenced(&rt.list());
+        assert_eq!(
+            ops,
+            vec![
+                Op::Stop(key("p", "a")),
+                Op::Stop(key("p", "b")),
+                Op::Stop(key("q", "x")),
+            ]
+        );
+        assert_eq!(apply(&mut rt, ops), vec![]);
+        assert_eq!(rt.list(), vec![]);
+        // Fixed point: nothing left to do while fenced, even though the Pods
+        // are still wanted.
+        assert_eq!(plan_fenced(&rt.list()), vec![]);
+        // Unfenced: the normal plan starts everything from scratch.
+        let starts = plan(NODE, &pods, &rt.list());
+        assert_eq!(starts.len(), 3);
+        assert!(starts.iter().all(|o| matches!(o, Op::Start { .. })));
+    }
+
+    #[test]
+    fn fenced_plan_dedups_duplicate_listings() {
+        let k = key("p", "a");
+        let running = vec![
+            rc(k.clone(), c("a", "i"), ContainerState::Running),
+            rc(k.clone(), c("a", "i"), ContainerState::Exited { code: 0 }),
+        ];
+        assert_eq!(plan_fenced(&running), vec![Op::Stop(k)]);
     }
 
     #[test]
