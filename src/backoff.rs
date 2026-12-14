@@ -1,0 +1,498 @@
+//! CrashLoop backoff: an exited container is not restarted on every tick but
+//! after an exponentially growing delay, and its restart count is tracked.
+//!
+//! Like [`crate::lease::LeaseRenewer`] this is pure: the caller supplies
+//! `now_ms`, nothing here reads a clock. [`plan_with_backoff`] wraps
+//! [`crate::sync::plan`] and withholds `Start` for keys that are in backoff.
+//!
+//! Timing caveat: an exit is noticed when the agent next lists the runtime, so
+//! all times are tick-granular (the agent ticks every 200 ms).
+
+use crate::sync::{plan, wanted, ContainerKey, ContainerState, Op, RunningContainer};
+use fleetr_api::types::{Container, Pod};
+use std::collections::BTreeMap;
+
+/// Backoff constants. The defaults follow the kubelet's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackoffConfig {
+    /// Delay after the first exit of a run of crashes.
+    pub base_ms: u64,
+    /// The delay never grows beyond this.
+    pub cap_ms: u64,
+    /// A run that lasted at least this long before exiting is "stable": the
+    /// delay schedule starts over (the next exit waits `base_ms` again).
+    pub stable_ms: u64,
+}
+
+impl Default for BackoffConfig {
+    fn default() -> Self {
+        BackoffConfig {
+            base_ms: 10_000,
+            cap_ms: 300_000,
+            stable_ms: 600_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    /// The spec the container was started from. A different wanted spec means
+    /// a spec change: the entry is dropped, so the new start is not delayed.
+    spec: Container,
+    /// When the current run was started (the time of the `Start` plan).
+    started_at: u64,
+    /// Consecutive short runs so far; the next delay is `base << streak`.
+    streak: u32,
+    /// Restarts observed (see [`RestartTracker::restart_count`]).
+    restarts: u32,
+    /// Set once an exit was observed, until the following run is seen
+    /// `Running`; that observation then counts one restart.
+    restart_pending: bool,
+    /// Earliest time the next `Start` may be planned (set by an exit).
+    backoff_until: Option<u64>,
+}
+
+/// Per-container restart bookkeeping. In-memory only: an agent restart starts
+/// from a clean slate (see the Issue's out-of-scope list).
+///
+/// Lifecycle rules:
+/// - an entry is created when a `Start` is planned (or a running container is
+///   first seen);
+/// - it is dropped when the key is no longer wanted (Pod deleted, rebound,
+///   finished, container removed from the spec) or the wanted spec changed, so
+///   a recreated Pod or an edited spec begins with no delay and a zero count;
+/// - the restart count therefore lives as long as the key is continuously
+///   wanted with the same spec, and is not reset by a stable run (only the
+///   delay schedule is).
+// shortcut: keyed by Pod name like `ContainerKey`, so a Pod deleted and
+// recreated with the same name and spec between two ticks keeps its entry;
+// add a UID to ObjectMeta when that matters.
+#[derive(Debug, Default)]
+pub struct RestartTracker {
+    cfg: BackoffConfig,
+    entries: BTreeMap<ContainerKey, Entry>,
+}
+
+impl RestartTracker {
+    pub fn new(cfg: BackoffConfig) -> Self {
+        RestartTracker {
+            cfg,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// How many times the container was restarted: runs observed `Running`
+    /// that followed an exit. 0 for a never-restarted or unknown key.
+    pub fn restart_count(&self, key: &ContainerKey) -> u32 {
+        self.entries.get(key).map_or(0, |e| e.restarts)
+    }
+
+    /// The earliest time a `Start` is allowed for `key`, if it is in backoff.
+    pub fn backoff_until(&self, key: &ContainerKey) -> Option<u64> {
+        self.entries.get(key).and_then(|e| e.backoff_until)
+    }
+
+    /// Number of tracked keys (for leak tests).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn delay_for(&self, streak: u32) -> u64 {
+        let factor = 1u64.checked_shl(streak).unwrap_or(u64::MAX);
+        self.cfg.base_ms.saturating_mul(factor).min(self.cfg.cap_ms)
+    }
+
+    fn observe(
+        &mut self,
+        want: &BTreeMap<ContainerKey, &Container>,
+        running: &[RunningContainer],
+        now_ms: u64,
+    ) {
+        // Prune keys that are gone and entries whose spec changed.
+        self.entries
+            .retain(|k, e| want.get(k).is_some_and(|c| e.spec == **c));
+
+        for (key, spec) in want {
+            let live = running
+                .iter()
+                .any(|r| &r.key == key && r.state == ContainerState::Running && r.spec == **spec);
+            let exited = running.iter().any(|r| {
+                &r.key == key
+                    && matches!(r.state, ContainerState::Exited { .. })
+                    && r.spec == **spec
+            });
+            if live {
+                let e = self.entries.entry(key.clone()).or_insert_with(|| Entry {
+                    spec: (*spec).clone(),
+                    started_at: now_ms,
+                    streak: 0,
+                    restarts: 0,
+                    restart_pending: false,
+                    backoff_until: None,
+                });
+                if e.restart_pending {
+                    e.restarts = e.restarts.saturating_add(1);
+                    e.restart_pending = false;
+                }
+            } else if exited {
+                let (started_at, streak) = match self.entries.get(key) {
+                    Some(e) if e.backoff_until.is_none() => (e.started_at, e.streak),
+                    Some(_) => continue, // exit already accounted for
+                    None => (now_ms, 0), // unknown run: treat as a fresh crash
+                };
+                let ran = now_ms.saturating_sub(started_at);
+                let streak = if ran >= self.cfg.stable_ms { 0 } else { streak };
+                let delay = self.delay_for(streak);
+                let e = self.entries.entry(key.clone()).or_insert_with(|| Entry {
+                    spec: (*spec).clone(),
+                    started_at,
+                    streak: 0,
+                    restarts: 0,
+                    restart_pending: false,
+                    backoff_until: None,
+                });
+                e.streak = streak.saturating_add(1);
+                e.restart_pending = true;
+                e.backoff_until = Some(now_ms.saturating_add(delay));
+            }
+        }
+    }
+
+    fn record_start(&mut self, key: &ContainerKey, spec: &Container, now_ms: u64) {
+        let e = self.entries.entry(key.clone()).or_insert_with(|| Entry {
+            spec: spec.clone(),
+            started_at: now_ms,
+            streak: 0,
+            restarts: 0,
+            restart_pending: false,
+            backoff_until: None,
+        });
+        e.started_at = now_ms;
+        e.backoff_until = None;
+    }
+}
+
+/// [`plan`] with CrashLoop backoff.
+///
+/// Observes `running` into `tracker` (an `Exited` container starts a delay),
+/// computes the normal plan, and drops `Start` ops for keys still in backoff.
+/// `Stop` ops are never delayed, so exited and orphaned entries are still
+/// cleaned out of the runtime. First starts and starts after a spec change
+/// have no tracker entry and are never delayed. A `Start` that is emitted
+/// clears the key's delay and stamps its start time; if that `Start` fails
+/// the next pass emits it again without counting a second restart.
+pub fn plan_with_backoff(
+    node: &str,
+    pods: &[Pod],
+    running: &[RunningContainer],
+    tracker: &mut RestartTracker,
+    now_ms: u64,
+) -> Vec<Op> {
+    let want = wanted(node, pods);
+    tracker.observe(&want, running, now_ms);
+    let mut ops = plan(node, pods, running);
+    ops.retain(|op| match op {
+        Op::Stop(_) => true,
+        Op::Start { key, spec } => {
+            if tracker.backoff_until(key).is_some_and(|t| now_ms < t) {
+                return false;
+            }
+            tracker.record_start(key, spec, now_ms);
+            true
+        }
+    });
+    ops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::{apply, fake::FakeRuntime, ContainerRuntime};
+    use fleetr_api::types::{ObjectMeta, PodSpec, PodStatus};
+
+    const NODE: &str = "n1";
+    const CFG: BackoffConfig = BackoffConfig {
+        base_ms: 1_000,
+        cap_ms: 8_000,
+        stable_ms: 20_000,
+    };
+
+    fn c(name: &str, image: &str) -> Container {
+        Container {
+            name: name.into(),
+            image: image.into(),
+            ..Default::default()
+        }
+    }
+
+    fn pod(name: &str, containers: Vec<Container>) -> Pod {
+        Pod {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: PodSpec {
+                containers,
+                node_name: Some(NODE.into()),
+                ..Default::default()
+            },
+            status: PodStatus::default(),
+        }
+    }
+
+    fn key(p: &str, c: &str) -> ContainerKey {
+        ContainerKey {
+            pod: p.into(),
+            container: c.into(),
+        }
+    }
+
+    struct Harness {
+        rt: FakeRuntime,
+        tracker: RestartTracker,
+        pods: Vec<Pod>,
+    }
+
+    impl Harness {
+        fn new(pods: Vec<Pod>) -> Self {
+            Harness {
+                rt: FakeRuntime::default(),
+                tracker: RestartTracker::new(CFG),
+                pods,
+            }
+        }
+
+        fn tick(&mut self, now: u64) -> Vec<Op> {
+            let ops = plan_with_backoff(NODE, &self.pods, &self.rt.list(), &mut self.tracker, now);
+            assert_eq!(apply(&mut self.rt, ops.clone()), vec![]);
+            ops
+        }
+
+        fn running(&self, k: &ContainerKey) -> bool {
+            self.rt
+                .list()
+                .iter()
+                .any(|r| &r.key == k && r.state == ContainerState::Running)
+        }
+    }
+
+    fn is_start(ops: &[Op]) -> bool {
+        ops.iter().any(|o| matches!(o, Op::Start { .. }))
+    }
+
+    #[test]
+    fn exit_is_not_restarted_before_the_delay() {
+        let k = key("p", "a");
+        let mut h = Harness::new(vec![pod("p", vec![c("a", "img")])]);
+        assert!(is_start(&h.tick(0))); // first start is immediate
+        h.rt.exit(&k, 1);
+        // Exit observed at t=100: the exited entry is cleaned up, but there is
+        // no Start until 100 + base.
+        assert_eq!(h.tick(100), vec![Op::Stop(k.clone())]);
+        assert_eq!(h.tracker.backoff_until(&k), Some(1_100));
+        assert_eq!(h.tick(600), vec![]);
+        assert_eq!(h.tick(1_099), vec![]);
+        assert!(!h.running(&k));
+        assert!(is_start(&h.tick(1_100)));
+        assert!(h.running(&k));
+    }
+
+    #[test]
+    fn delays_double_up_to_the_cap() {
+        let k = key("p", "a");
+        let mut h = Harness::new(vec![pod("p", vec![c("a", "img")])]);
+        let mut now = 0;
+        h.tick(now);
+        let mut delays = Vec::new();
+        for _ in 0..6 {
+            h.rt.exit(&k, 1);
+            now += 10; // crashes almost immediately
+            h.tick(now);
+            let until = h.tracker.backoff_until(&k).unwrap();
+            delays.push(until - now);
+            now = until;
+            assert!(is_start(&h.tick(now)));
+        }
+        assert_eq!(delays, vec![1_000, 2_000, 4_000, 8_000, 8_000, 8_000]);
+    }
+
+    #[test]
+    fn stable_run_resets_the_delay_schedule() {
+        let k = key("p", "a");
+        let mut h = Harness::new(vec![pod("p", vec![c("a", "img")])]);
+        h.tick(0);
+        let mut now = 0;
+        for _ in 0..3 {
+            h.rt.exit(&k, 1);
+            now += 10;
+            h.tick(now);
+            now = h.tracker.backoff_until(&k).unwrap();
+            h.tick(now);
+        }
+        // Next delay would be 8_000. The container instead runs stably for
+        // longer than stable_ms before exiting: back to base.
+        now += CFG.stable_ms;
+        h.tick(now); // running, nothing to do
+        h.rt.exit(&k, 1);
+        now += 5;
+        h.tick(now);
+        assert_eq!(h.tracker.backoff_until(&k), Some(now + CFG.base_ms));
+        // Just under the window does not reset.
+        now = h.tracker.backoff_until(&k).unwrap();
+        h.tick(now);
+        h.rt.exit(&k, 1);
+        now += CFG.stable_ms - 1;
+        h.tick(now);
+        assert_eq!(h.tracker.backoff_until(&k), Some(now + 2 * CFG.base_ms));
+    }
+
+    #[test]
+    fn restart_count_increments_once_per_restart() {
+        let k = key("p", "a");
+        let mut h = Harness::new(vec![pod("p", vec![c("a", "img")])]);
+        h.tick(0);
+        assert_eq!(h.tracker.restart_count(&k), 0);
+        h.rt.exit(&k, 1);
+        h.tick(10);
+        assert_eq!(h.tracker.restart_count(&k), 0); // exited, not yet restarted
+        h.tick(1_010); // restarted
+        h.tick(1_210); // observed running
+        h.tick(1_410); // more ticks do not count again
+        assert_eq!(h.tracker.restart_count(&k), 1);
+        h.rt.exit(&k, 1);
+        h.tick(1_500);
+        let until = h.tracker.backoff_until(&k).unwrap();
+        h.tick(until);
+        h.tick(until + 200);
+        assert_eq!(h.tracker.restart_count(&k), 2);
+        // A stable run resets the delay, not the count.
+        h.tick(until + CFG.stable_ms * 2);
+        assert_eq!(h.tracker.restart_count(&k), 2);
+    }
+
+    #[test]
+    fn failed_start_is_retried_without_double_counting() {
+        let k = key("p", "a");
+        let pods = vec![pod("p", vec![c("a", "img")])];
+        let mut tracker = RestartTracker::new(CFG);
+        let exited = vec![RunningContainer {
+            key: k.clone(),
+            spec: c("a", "img"),
+            state: ContainerState::Exited { code: 1 },
+        }];
+        plan_with_backoff(NODE, &pods, &exited, &mut tracker, 0);
+        // Backoff over; the Start is emitted but "fails" (runtime still empty).
+        for now in [1_000, 1_200, 1_400] {
+            let ops = plan_with_backoff(NODE, &pods, &[], &mut tracker, now);
+            assert!(is_start(&ops), "t={now}");
+        }
+        let live = vec![RunningContainer {
+            state: ContainerState::Running,
+            ..exited[0].clone()
+        }];
+        plan_with_backoff(NODE, &pods, &live, &mut tracker, 1_600);
+        assert_eq!(tracker.restart_count(&k), 1);
+    }
+
+    #[test]
+    fn backoff_is_per_container() {
+        let mut h = Harness::new(vec![pod("p", vec![c("a", "img"), c("b", "img")])]);
+        h.tick(0);
+        h.rt.exit(&key("p", "a"), 1);
+        h.tick(10);
+        assert!(h.running(&key("p", "b")));
+        assert_eq!(h.tracker.backoff_until(&key("p", "b")), None);
+        assert_eq!(h.tracker.restart_count(&key("p", "b")), 0);
+        // A new container starts at once even while a sibling is in backoff.
+        h.pods[0].spec.containers.push(c("d", "img"));
+        assert!(is_start(&h.tick(20)));
+        assert!(h.running(&key("p", "d")));
+        assert!(!h.running(&key("p", "a")));
+    }
+
+    #[test]
+    fn spec_change_during_backoff_starts_immediately() {
+        let k = key("p", "a");
+        let mut h = Harness::new(vec![pod("p", vec![c("a", "v1")])]);
+        h.tick(0);
+        h.rt.exit(&k, 1);
+        h.tick(10);
+        assert!(h.tracker.backoff_until(&k).is_some());
+        h.pods[0].spec.containers[0].image = "v2".into();
+        assert!(is_start(&h.tick(20)));
+        assert_eq!(h.rt.list()[0].spec.image, "v2");
+        assert_eq!(h.tracker.restart_count(&k), 0);
+        assert_eq!(h.tracker.backoff_until(&k), None);
+    }
+
+    #[test]
+    fn orphans_are_stopped_and_pruned() {
+        let mut h = Harness::new(vec![
+            pod("p", vec![c("a", "img")]),
+            pod("q", vec![c("a", "img")]),
+        ]);
+        h.tick(0);
+        h.rt.exit(&key("q", "a"), 1);
+        h.tick(10); // q/a in backoff
+        assert_eq!(h.tracker.len(), 2);
+        h.pods.clear(); // both Pods deleted
+        let ops = h.tick(20);
+        assert_eq!(ops, vec![Op::Stop(key("p", "a"))]);
+        assert!(h.tracker.is_empty(), "tracker leaked entries");
+        // Recreated Pod: no inherited delay or count.
+        h.pods.push(pod("q", vec![c("a", "img")]));
+        assert!(is_start(&h.tick(30)));
+        assert_eq!(h.tracker.restart_count(&key("q", "a")), 0);
+    }
+
+    #[test]
+    fn exited_entry_is_stopped_even_in_backoff() {
+        let k = key("p", "a");
+        let pods = vec![pod("p", vec![c("a", "img")])];
+        let mut tracker = RestartTracker::new(CFG);
+        let exited = vec![RunningContainer {
+            key: k.clone(),
+            spec: c("a", "img"),
+            state: ContainerState::Exited { code: 2 },
+        }];
+        // Seen again while still in backoff (Stop failed earlier): Stop is
+        // re-planned, the delay is not extended.
+        let ops = plan_with_backoff(NODE, &pods, &exited, &mut tracker, 0);
+        assert_eq!(ops, vec![Op::Stop(k.clone())]);
+        let ops = plan_with_backoff(NODE, &pods, &exited, &mut tracker, 500);
+        assert_eq!(ops, vec![Op::Stop(k.clone())]);
+        assert_eq!(tracker.backoff_until(&k), Some(1_000));
+    }
+
+    /// Exits are noticed (and their delay started) in the pass that stops
+    /// them, so once the delay has elapsed a second pass converges, like the
+    /// plain planner does.
+    #[test]
+    fn converges_once_delays_elapsed() {
+        let pods = vec![pod("p", vec![c("a", "img"), c("b", "img")])];
+        let mut rt = FakeRuntime::default();
+        let mut tracker = RestartTracker::new(CFG);
+        let mut now = 0;
+        for round in 0..50u64 {
+            for r in rt.list() {
+                if (round + r.key.container.len() as u64 + r.key.pod.len() as u64).is_multiple_of(3)
+                {
+                    rt.exit(&r.key, 1);
+                }
+            }
+            // Pass 1 observes exits and cleans them up; pass 2, far beyond the
+            // cap and stable windows, starts what is missing.
+            for _ in 0..2 {
+                let ops = plan_with_backoff(NODE, &pods, &rt.list(), &mut tracker, now);
+                assert_eq!(apply(&mut rt, ops), vec![]);
+                now += 1_000_000;
+            }
+            assert_eq!(rt.list().len(), 2, "round {round}");
+            assert!(rt.list().iter().all(|r| r.state == ContainerState::Running));
+        }
+    }
+}
