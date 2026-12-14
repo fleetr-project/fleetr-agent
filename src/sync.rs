@@ -64,6 +64,24 @@ pub trait ContainerRuntime {
     fn take_output(&mut self, key: &ContainerKey) -> Result<Vec<u8>, RuntimeError>;
 }
 
+/// The containers this Node should run: those of Pods bound to `node` that
+/// are Pending or Running, keyed by [`ContainerKey`].
+pub(crate) fn wanted<'a>(node: &str, pods: &'a [Pod]) -> BTreeMap<ContainerKey, &'a Container> {
+    pods.iter()
+        .filter(|p| p.spec.node_name.as_deref() == Some(node))
+        .filter(|p| matches!(p.status.phase, PodPhase::Pending | PodPhase::Running))
+        .flat_map(|p| {
+            p.spec.containers.iter().map(move |c| {
+                let key = ContainerKey {
+                    pod: p.metadata.name.clone(),
+                    container: c.name.clone(),
+                };
+                (key, c)
+            })
+        })
+        .collect()
+}
+
 /// Compute the operations that make this Node's containers match its Pods.
 ///
 /// A container is wanted when its Pod is bound to `node` and is Pending or
@@ -84,20 +102,7 @@ pub trait ContainerRuntime {
 // shortcut: restart policy is always "Always" and any spec change (probes
 // included) restarts; revisit when PodSpec grows a restartPolicy field.
 pub fn plan(node: &str, pods: &[Pod], running: &[RunningContainer]) -> Vec<Op> {
-    let want: BTreeMap<ContainerKey, &Container> = pods
-        .iter()
-        .filter(|p| p.spec.node_name.as_deref() == Some(node))
-        .filter(|p| matches!(p.status.phase, PodPhase::Pending | PodPhase::Running))
-        .flat_map(|p| {
-            p.spec.containers.iter().map(move |c| {
-                let key = ContainerKey {
-                    pod: p.metadata.name.clone(),
-                    container: c.name.clone(),
-                };
-                (key, c)
-            })
-        })
-        .collect();
+    let want = wanted(node, pods);
 
     let keep = |r: &RunningContainer| {
         r.state == ContainerState::Running && want.get(&r.key).is_some_and(|c| r.spec == **c)
