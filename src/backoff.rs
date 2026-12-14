@@ -45,11 +45,25 @@ struct Entry {
     streak: u32,
     /// Restarts observed (see [`RestartTracker::restart_count`]).
     restarts: u32,
-    /// Set once an exit was observed, until the following run is seen
-    /// `Running`; that observation then counts one restart.
+    /// Set once an exit was observed, until the next `Start` is planned; that
+    /// `Start` counts one restart (so a container that exits before it is ever
+    /// listed `Running` is still counted, and a retried failed `Start` is not).
     restart_pending: bool,
     /// Earliest time the next `Start` may be planned (set by an exit).
     backoff_until: Option<u64>,
+}
+
+impl Entry {
+    fn new(spec: &Container, now_ms: u64) -> Self {
+        Entry {
+            spec: spec.clone(),
+            started_at: now_ms,
+            streak: 0,
+            restarts: 0,
+            restart_pending: false,
+            backoff_until: None,
+        }
+    }
 }
 
 /// Per-container restart bookkeeping. In-memory only: an agent restart starts
@@ -81,8 +95,7 @@ impl RestartTracker {
         }
     }
 
-    /// How many times the container was restarted: runs observed `Running`
-    /// that followed an exit. 0 for a never-restarted or unknown key.
+    /// How many times a restart was planned after an observed exit. 0 for a never-restarted or unknown key.
     pub fn restart_count(&self, key: &ContainerKey) -> u32 {
         self.entries.get(key).map_or(0, |e| e.restarts)
     }
@@ -126,18 +139,9 @@ impl RestartTracker {
                     && r.spec == **spec
             });
             if live {
-                let e = self.entries.entry(key.clone()).or_insert_with(|| Entry {
-                    spec: (*spec).clone(),
-                    started_at: now_ms,
-                    streak: 0,
-                    restarts: 0,
-                    restart_pending: false,
-                    backoff_until: None,
-                });
-                if e.restart_pending {
-                    e.restarts = e.restarts.saturating_add(1);
-                    e.restart_pending = false;
-                }
+                self.entries
+                    .entry(key.clone())
+                    .or_insert_with(|| Entry::new(spec, now_ms));
             } else if exited {
                 let (started_at, streak) = match self.entries.get(key) {
                     Some(e) if e.backoff_until.is_none() => (e.started_at, e.streak),
@@ -147,14 +151,10 @@ impl RestartTracker {
                 let ran = now_ms.saturating_sub(started_at);
                 let streak = if ran >= self.cfg.stable_ms { 0 } else { streak };
                 let delay = self.delay_for(streak);
-                let e = self.entries.entry(key.clone()).or_insert_with(|| Entry {
-                    spec: (*spec).clone(),
-                    started_at,
-                    streak: 0,
-                    restarts: 0,
-                    restart_pending: false,
-                    backoff_until: None,
-                });
+                let e = self
+                    .entries
+                    .entry(key.clone())
+                    .or_insert_with(|| Entry::new(spec, started_at));
                 e.streak = streak.saturating_add(1);
                 e.restart_pending = true;
                 e.backoff_until = Some(now_ms.saturating_add(delay));
@@ -163,14 +163,14 @@ impl RestartTracker {
     }
 
     fn record_start(&mut self, key: &ContainerKey, spec: &Container, now_ms: u64) {
-        let e = self.entries.entry(key.clone()).or_insert_with(|| Entry {
-            spec: spec.clone(),
-            started_at: now_ms,
-            streak: 0,
-            restarts: 0,
-            restart_pending: false,
-            backoff_until: None,
-        });
+        let e = self
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| Entry::new(spec, now_ms));
+        if e.restart_pending {
+            e.restarts = e.restarts.saturating_add(1);
+            e.restart_pending = false;
+        }
         e.started_at = now_ms;
         e.backoff_until = None;
     }
@@ -318,6 +318,7 @@ mod tests {
             assert!(is_start(&h.tick(now)));
         }
         assert_eq!(delays, vec![1_000, 2_000, 4_000, 8_000, 8_000, 8_000]);
+        assert_eq!(h.tracker.restart_count(&k), 6);
     }
 
     #[test]
@@ -372,6 +373,25 @@ mod tests {
         // A stable run resets the delay, not the count.
         h.tick(until + CFG.stable_ms * 2);
         assert_eq!(h.tracker.restart_count(&k), 2);
+    }
+
+    /// The motivating case: the container exits before the agent ever lists it
+    /// `Running`, so the restart must be counted without a `Running` sighting.
+    #[test]
+    fn instant_crash_counts_restarts() {
+        let k = key("p", "a");
+        let mut h = Harness::new(vec![pod("p", vec![c("a", "img")])]);
+        let mut now = 0;
+        h.tick(now);
+        for n in 1..=3 {
+            h.rt.exit(&k, 1); // exits before the agent ever lists it Running
+            now += 200;
+            h.tick(now);
+            assert_eq!(h.tracker.restart_count(&k), n - 1);
+            now = h.tracker.backoff_until(&k).unwrap();
+            assert!(is_start(&h.tick(now)));
+            assert_eq!(h.tracker.restart_count(&k), n);
+        }
     }
 
     #[test]
