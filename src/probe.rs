@@ -1127,6 +1127,34 @@ mod tests {
     }
 
     #[test]
+    fn editing_the_spec_of_a_pod_with_a_spent_budget_does_not_fail_it() {
+        let c = ProbeConfig {
+            max_restarts: 2,
+            ..cfg()
+        };
+        let mut h = H::new(pod(None, None), c);
+        let mut r = script(true, &[]);
+        let mut now = 0;
+        h.tick(now, &mut r);
+        for _ in 1..=2 {
+            h.rt.exit(&key(), 1);
+            now += 10;
+            h.tick(now, &mut r);
+            now = h.restarts.backoff_until(&key()).unwrap();
+            h.tick(now, &mut r);
+        }
+        assert_eq!(h.restarts.restart_count(&key()), 2);
+        // A third crash, and the image is fixed before the agent sees it.
+        h.rt.exit(&key(), 1);
+        h.pod.spec.containers[0].image = "v2".into();
+        h.tick(now + 10, &mut r);
+        assert_ne!(h.pod.status.phase, PodPhase::Failed);
+        h.tick(now + 20, &mut r);
+        assert_eq!(h.pod.status.phase, PodPhase::Running);
+        assert_eq!(h.rt.list()[0].spec.image, "v2");
+    }
+
+    #[test]
     fn state_follows_the_container_lifecycle() {
         let mut h = H::new(pod(tcp(), tcp()), cfg());
         let mut r = script(true, &[]);
