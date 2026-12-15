@@ -31,6 +31,12 @@
 //! restarted until its budget is spent and it is `Failed`, although
 //! `fleetr-api` validation still accepts `Exec` probes.
 //!
+//! Wiring note: the caller must store the returned status (notably `Failed`)
+//! in the Pods it passes to `plan_with_backoff` *before* planning. A `Failed`
+//! reported for an exited container is only visible while it is still listed
+//! `Exited`; if it is not persisted before the backoff expires, the next plan
+//! restarts the container once more.
+//!
 //! Probes target `127.0.0.1` by default: until Pod networking exists,
 //! containers are assumed to share the host network namespace (hypothesis;
 //! verify by running a listening container under `fleetr-runtime` and
@@ -984,6 +990,140 @@ mod tests {
         );
         assert!(!out.status.contains_key("other"));
         assert_eq!(out.status.len(), 2);
+    }
+
+    #[test]
+    fn spec_change_resets_probe_state_and_ignores_the_old_container() {
+        let old = pod(tcp(), None);
+        let mut rt = FakeRuntime::default();
+        let mut rs = RestartTracker::new(BACKOFF);
+        let mut probes = ProbeTracker::new(cfg());
+        rt.start(&key(), &old.spec.containers[0]).unwrap();
+        let mut ok = script(true, &[]);
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&old),
+            &rt.list(),
+            &mut rs,
+            &mut ok,
+            0,
+        );
+        assert!(out.status["p"].ready);
+        assert_eq!(probes.len(), 1);
+        // The wanted spec changes; the runtime still lists the old container.
+        let mut new = old.clone();
+        new.spec.containers[0].image = "img2".into();
+        let runs = ok.runs;
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&new),
+            &rt.list(),
+            &mut rs,
+            &mut ok,
+            1_000,
+        );
+        assert_eq!(ok.runs, runs, "no probe against the old-spec container");
+        assert!(!out.status["p"].ready);
+        assert!(probes.is_empty());
+        // The new container is not ready until its own probe passes.
+        rt.stop(&key()).unwrap();
+        rt.start(&key(), &new.spec.containers[0]).unwrap();
+        let mut bad = script(false, &[]);
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&new),
+            &rt.list(),
+            &mut rs,
+            &mut bad,
+            2_000,
+        );
+        assert!(!out.status["p"].ready);
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&new),
+            &rt.list(),
+            &mut rs,
+            &mut ok,
+            3_000,
+        );
+        assert!(out.status["p"].ready);
+    }
+
+    #[test]
+    fn a_failed_pod_stays_failed_even_if_its_container_is_still_listed() {
+        let mut p = pod(tcp(), tcp());
+        p.status.phase = PodPhase::Failed;
+        let mut rt = FakeRuntime::default();
+        rt.start(&key(), &p.spec.containers[0]).unwrap();
+        let mut rs = RestartTracker::new(BACKOFF);
+        let mut probes = ProbeTracker::new(cfg());
+        let mut r = script(true, &[]);
+        let out = probes.tick(NODE, &[p], &rt.list(), &mut rs, &mut r, 0);
+        assert!(out.status.is_empty(), "{:?}", out.status);
+        assert!(out.ops.is_empty());
+        assert_eq!(r.runs, 0);
+        assert!(probes.is_empty());
+    }
+
+    #[test]
+    fn pod_is_not_ready_on_the_tick_that_stops_its_container() {
+        let c = ProbeConfig {
+            liveness_failure_threshold: 1,
+            ..cfg()
+        };
+        let mut h = H::new(pod(tcp(), tcp()), c);
+        // Readiness passes, then the liveness probe fails (probe order per tick:
+        // readiness, liveness).
+        let mut r = script(true, &[true, true, true, false]);
+        h.tick(0, &mut r); // start
+        h.tick(100, &mut r); // readiness ok, liveness ok
+        assert!(h.pod.status.ready);
+        let (out, _) = h.tick(200, &mut r); // readiness ok, liveness fails
+        assert_eq!(out.ops, vec![Op::Stop(key())]);
+        assert_eq!(
+            out.status["p"],
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: false
+            }
+        );
+    }
+
+    #[test]
+    fn container_replaced_between_ticks_does_not_inherit_probe_state() {
+        let old = pod(tcp(), None);
+        let mut new = old.clone();
+        new.spec.containers[0].image = "img2".into();
+        let mut rt = FakeRuntime::default();
+        let mut rs = RestartTracker::new(BACKOFF);
+        let mut probes = ProbeTracker::new(cfg());
+        rt.start(&key(), &old.spec.containers[0]).unwrap();
+        let mut ok = script(true, &[]);
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&old),
+            &rt.list(),
+            &mut rs,
+            &mut ok,
+            0,
+        );
+        assert!(out.status["p"].ready);
+        // Stop + Start with the new spec happen between two ticks, so the
+        // tracker never sees the old container under the new wanted spec. The
+        // old probe is not due yet (period 100), but its state must be gone.
+        rt.stop(&key()).unwrap();
+        rt.start(&key(), &new.spec.containers[0]).unwrap();
+        let mut bad = script(false, &[]);
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&new),
+            &rt.list(),
+            &mut rs,
+            &mut bad,
+            10,
+        );
+        assert_eq!(bad.runs, 1, "fresh state: the probe runs at once");
+        assert!(!out.status["p"].ready);
     }
 
     #[test]
