@@ -26,6 +26,11 @@
 //!   the returned status in the Pod passed to `plan`, the containers are
 //!   stopped and never started again.
 //!
+//! An `Exec` probe always fails (see [`NetProbeRunner`]): a Pod with an `Exec`
+//! readiness probe is never ready, and one with an `Exec` liveness probe is
+//! restarted until its budget is spent and it is `Failed`, although
+//! `fleetr-api` validation still accepts `Exec` probes.
+//!
 //! Probes target `127.0.0.1` by default: until Pod networking exists,
 //! containers are assumed to share the host network namespace (hypothesis;
 //! verify by running a listening container under `fleetr-runtime` and
@@ -61,6 +66,10 @@ pub struct ProbeConfig {
     pub liveness_failure_threshold: u32,
     /// Restart budget: a container that needs another restart after this many
     /// restarts makes the Pod `Failed`.
+    // shortcut: the count is never reset by a long stable run (see
+    // `RestartTracker`), so a Pod that crashes rarely still becomes `Failed` at
+    // its `max_restarts + 1`th lifetime restart; revisit with a time-decayed
+    // budget when that bites.
     pub max_restarts: u32,
 }
 
@@ -774,6 +783,7 @@ mod tests {
             ("HTTP/1.1 200 OK\r\n\r\n", true),
             ("HTTP/1.1 302 Found\r\nLocation: /x\r\n\r\n", true),
             ("HTTP/1.1 199 Odd\r\n\r\n", false),
+            ("HTTP/1.1 400 Bad Request\r\n\r\n", false),
             ("HTTP/1.1 404 Not Found\r\n\r\n", false),
             ("HTTP/1.1 500 Oops\r\n\r\n", false),
             ("garbage\r\n\r\n", false),
@@ -800,6 +810,180 @@ mod tests {
             .unwrap_err();
         assert!(err.starts_with("read"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    fn multi_pod(name: &str, node: &str, containers: Vec<Container>) -> Pod {
+        Pod {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: PodSpec {
+                containers,
+                node_name: Some(node.into()),
+                ..Default::default()
+            },
+            status: PodStatus::default(),
+        }
+    }
+
+    fn ctr(name: &str, readiness: Option<Probe>) -> Container {
+        Container {
+            name: name.into(),
+            image: "img".into(),
+            readiness,
+            ..Default::default()
+        }
+    }
+
+    fn ck(pod: &str, c: &str) -> ContainerKey {
+        ContainerKey {
+            pod: pod.into(),
+            container: c.into(),
+        }
+    }
+
+    #[test]
+    fn failing_readiness_never_restarts() {
+        let mut h = H::new(pod(tcp(), None), cfg());
+        let mut r = script(false, &[]);
+        h.tick(0, &mut r);
+        // Many more failures than the liveness threshold (3), over many periods.
+        for i in 1..=10u64 {
+            let (out, ops) = h.tick(i * 100, &mut r);
+            assert!(out.ops.is_empty() && ops.is_empty(), "tick {i}: {ops:?}");
+        }
+        assert_eq!(r.runs, 10);
+        assert_eq!(h.restarts.restart_count(&key()), 0);
+        assert_eq!(h.rt.list().len(), 1);
+        assert_eq!(
+            h.pod.status,
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: false
+            }
+        );
+    }
+
+    #[test]
+    fn pod_is_ready_only_when_every_container_is_ready_and_running() {
+        // "a" has a passing readiness probe, "b" a failing one.
+        let pod = multi_pod("p", NODE, vec![ctr("a", tcp()), ctr("b", tcp())]);
+        let mut rt = FakeRuntime::default();
+        let mut rs = RestartTracker::new(BACKOFF);
+        let mut probes = ProbeTracker::new(cfg());
+        // Only "a" runs: not Running (Pending stays Pending), not ready.
+        rt.start(&ck("p", "a"), &pod.spec.containers[0]).unwrap();
+        let mut ok = script(true, &[]);
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &mut ok,
+            0,
+        );
+        assert_eq!(
+            out.status["p"],
+            PodStatus {
+                phase: PodPhase::Pending,
+                ready: false
+            }
+        );
+        // Both run; "a" passes, "b" fails (probes run in key order: a, b).
+        rt.start(&ck("p", "b"), &pod.spec.containers[1]).unwrap();
+        let mut mixed = script(false, &[true, false]);
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &mut mixed,
+            100,
+        );
+        assert_eq!(
+            out.status["p"],
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: false
+            }
+        );
+        // Both pass: ready.
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &mut ok,
+            200,
+        );
+        assert_eq!(
+            out.status["p"],
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: true
+            }
+        );
+        // "b" exits: no longer Running+ready (phase kept, not ready).
+        rt.exit(&ck("p", "b"), 1);
+        let mut pod2 = pod.clone();
+        pod2.status.phase = PodPhase::Running;
+        let out = probes.tick(NODE, &[pod2], &rt.list(), &mut rs, &mut ok, 300);
+        assert_eq!(
+            out.status["p"],
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: false
+            }
+        );
+        // A probe-less sibling does not make a failing container ready.
+        let pod3 = multi_pod("q", NODE, vec![ctr("a", tcp()), ctr("b", None)]);
+        let mut rt = FakeRuntime::default();
+        for c in &pod3.spec.containers {
+            rt.start(&ck("q", &c.name), c).unwrap();
+        }
+        let mut bad = script(false, &[]);
+        let mut probes = ProbeTracker::new(cfg());
+        let out = probes.tick(NODE, &[pod3], &rt.list(), &mut rs, &mut bad, 0);
+        assert!(!out.status["q"].ready);
+    }
+
+    #[test]
+    fn budget_failure_is_scoped_to_its_pod_and_node() {
+        let c = ProbeConfig {
+            max_restarts: 0,
+            ..cfg()
+        };
+        let sick = multi_pod("sick", NODE, vec![ctr("a", None)]);
+        let well = multi_pod("well", NODE, vec![ctr("a", None)]);
+        let other = multi_pod("other", "n2", vec![ctr("a", None)]);
+        let pods = [sick, well, other];
+        let mut rt = FakeRuntime::default();
+        let mut rs = RestartTracker::new(BACKOFF);
+        let mut probes = ProbeTracker::new(c);
+        let mut r = script(true, &[]);
+        for p in &pods {
+            rt.start(&ck(&p.metadata.name, "a"), &p.spec.containers[0])
+                .unwrap();
+        }
+        rt.exit(&ck("sick", "a"), 1);
+        let out = probes.tick(NODE, &pods, &rt.list(), &mut rs, &mut r, 0);
+        assert_eq!(
+            out.status["sick"],
+            PodStatus {
+                phase: PodPhase::Failed,
+                ready: false
+            }
+        );
+        assert_eq!(
+            out.status["well"],
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: true
+            }
+        );
+        assert!(!out.status.contains_key("other"));
+        assert_eq!(out.status.len(), 2);
     }
 
     #[test]
