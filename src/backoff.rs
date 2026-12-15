@@ -143,23 +143,39 @@ impl RestartTracker {
                     .entry(key.clone())
                     .or_insert_with(|| Entry::new(spec, now_ms));
             } else if exited {
-                let (started_at, streak) = match self.entries.get(key) {
-                    Some(e) if e.backoff_until.is_none() => (e.started_at, e.streak),
-                    Some(_) => continue, // exit already accounted for
-                    None => (now_ms, 0), // unknown run: treat as a fresh crash
-                };
-                let ran = now_ms.saturating_sub(started_at);
-                let streak = if ran >= self.cfg.stable_ms { 0 } else { streak };
-                let delay = self.delay_for(streak);
-                let e = self
-                    .entries
-                    .entry(key.clone())
-                    .or_insert_with(|| Entry::new(spec, started_at));
-                e.streak = streak.saturating_add(1);
-                e.restart_pending = true;
-                e.backoff_until = Some(now_ms.saturating_add(delay));
+                self.note_exit(key, spec, now_ms);
             }
         }
+    }
+
+    /// Account one exit of `key`: start (or extend the schedule of) its delay
+    /// and mark a restart as pending. Idempotent until the next `Start`: an exit
+    /// already accounted for is ignored.
+    fn note_exit(&mut self, key: &ContainerKey, spec: &Container, now_ms: u64) {
+        let (started_at, streak) = match self.entries.get(key) {
+            Some(e) if e.backoff_until.is_none() => (e.started_at, e.streak),
+            Some(_) => return,   // exit already accounted for
+            None => (now_ms, 0), // unknown run: treat as a fresh crash
+        };
+        let ran = now_ms.saturating_sub(started_at);
+        let streak = if ran >= self.cfg.stable_ms { 0 } else { streak };
+        let delay = self.delay_for(streak);
+        let e = self
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| Entry::new(spec, started_at));
+        e.streak = streak.saturating_add(1);
+        e.restart_pending = true;
+        e.backoff_until = Some(now_ms.saturating_add(delay));
+    }
+
+    /// Treat a restart the agent itself requested (for example a failed
+    /// liveness probe) like a crash: the next `Start` for `key` waits out the
+    /// same exponential delay and counts one restart. The caller still has to
+    /// stop the container. Calling it again before that `Start` is planned
+    /// changes nothing, so a retried `Stop` is not counted twice.
+    pub fn request_restart(&mut self, key: &ContainerKey, spec: &Container, now_ms: u64) {
+        self.note_exit(key, spec, now_ms);
     }
 
     fn record_start(&mut self, key: &ContainerKey, spec: &Container, now_ms: u64) {
