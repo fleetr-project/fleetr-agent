@@ -1,0 +1,827 @@
+//! Readiness and liveness probes: scheduling, execution and the Pod status
+//! decision.
+//!
+//! [`ProbeTracker::tick`] is the one entry point. Like
+//! [`crate::lease::LeaseRenewer`] it reads no clock (the caller passes
+//! `now_ms`); the only I/O is behind the [`ProbeRunner`] trait, so tests
+//! inject results. Per tick it
+//!
+//! 1. runs the probes that are due against containers that are running with
+//!    the wanted spec,
+//! 2. turns consecutive liveness failures into a restart request (a `Stop`
+//!    op, with the restart counted and delayed by the same
+//!    [`RestartTracker`] backoff as a crash), and
+//! 3. computes the new [`PodStatus`] of every Pod bound to this Node.
+//!
+//! Decision rules (documented defaults in [`ProbeConfig`]):
+//! - A Pod is `Running` + `ready` only when every container is running with
+//!   the wanted spec and every readiness probe currently passes. A failing
+//!   readiness probe flips `ready` back to false without restarting.
+//! - A Pod whose containers are not all running keeps its phase and is not
+//!   ready (`Pending` stays `Pending`).
+//! - **Terminal condition**: a container needs a restart (it exited, or its
+//!   liveness probe crossed the threshold) while its restart count already
+//!   is `max_restarts`. The Pod becomes `Failed`; no restart is requested.
+//!   [`crate::sync::plan`] ignores `Failed` Pods, so once the caller stores
+//!   the returned status in the Pod passed to `plan`, the containers are
+//!   stopped and never started again.
+//!
+//! Probes target `127.0.0.1` by default: until Pod networking exists,
+//! containers are assumed to share the host network namespace (hypothesis;
+//! verify by running a listening container under `fleetr-runtime` and
+//! probing its port).
+// shortcut: restart policy is always "Always", so `Succeeded` is not
+// reachable (an exit with code 0 is restarted like any other exit); revisit
+// when PodSpec grows a restartPolicy field.
+// shortcut: probes run synchronously inside `tick`, so a probe that hits its
+// timeout delays the loop by up to `timeout_ms`; move them to worker threads
+// if the agent tick must stay at 200 ms with many slow probes.
+
+use crate::backoff::RestartTracker;
+use crate::sync::{wanted, ContainerKey, ContainerState, Op, RunningContainer};
+use fleetr_api::types::{Container, Pod, PodPhase, PodStatus, Probe};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::time::Duration;
+
+/// Probe timing and thresholds. The schema has no per-probe fields yet, so
+/// these apply to every probe (a `fleetr-api` follow-up).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeConfig {
+    /// Time between two runs of one probe. The first run is immediate.
+    pub period_ms: u64,
+    /// A probe that has not finished after this long fails.
+    pub timeout_ms: u64,
+    /// Consecutive successes before a container becomes ready.
+    pub readiness_success_threshold: u32,
+    /// Consecutive failures before a ready container becomes not ready.
+    pub readiness_failure_threshold: u32,
+    /// Consecutive liveness failures that request a restart.
+    pub liveness_failure_threshold: u32,
+    /// Restart budget: a container that needs another restart after this many
+    /// restarts makes the Pod `Failed`.
+    pub max_restarts: u32,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        ProbeConfig {
+            period_ms: 10_000,
+            timeout_ms: 1_000,
+            readiness_success_threshold: 1,
+            readiness_failure_threshold: 1,
+            liveness_failure_threshold: 3,
+            max_restarts: 5,
+        }
+    }
+}
+
+/// Result of one probe run: `Err` carries the reason.
+pub type ProbeResult = Result<(), String>;
+
+/// Executes a probe against a container. The default is [`NetProbeRunner`].
+pub trait ProbeRunner {
+    fn run(&mut self, key: &ContainerKey, probe: &Probe, timeout_ms: u64) -> ProbeResult;
+}
+
+/// Std-only runner: `Tcp` connects, `Http` sends a `GET` and accepts a 2xx or
+/// 3xx status line (no TLS, no redirect following). `Exec` needs runtime exec
+/// support that does not exist yet, so it fails explicitly.
+#[derive(Debug, Clone)]
+pub struct NetProbeRunner {
+    pub host: IpAddr,
+}
+
+impl Default for NetProbeRunner {
+    fn default() -> Self {
+        NetProbeRunner {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        }
+    }
+}
+
+impl ProbeRunner for NetProbeRunner {
+    fn run(&mut self, _key: &ContainerKey, probe: &Probe, timeout_ms: u64) -> ProbeResult {
+        let timeout = Duration::from_millis(timeout_ms.max(1));
+        match probe {
+            Probe::Tcp { port } => connect(self.host, *port, timeout).map(|_| ()),
+            Probe::Http { path, port } => {
+                let mut s = connect(self.host, *port, timeout)?;
+                let req = format!(
+                    "GET {path} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    self.host
+                );
+                s.write_all(req.as_bytes())
+                    .map_err(|e| format!("write: {e}"))?;
+                let mut buf = [0u8; 64];
+                let mut n = 0;
+                // Read until the status line is complete (or the peer stops).
+                while n < buf.len() && !buf[..n].contains(&b'\n') {
+                    match s.read(&mut buf[n..]) {
+                        Ok(0) => break,
+                        Ok(k) => n += k,
+                        Err(e) => return Err(format!("read: {e}")),
+                    }
+                }
+                let line = String::from_utf8_lossy(&buf[..n]);
+                let code: u16 = line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|c| c.parse().ok())
+                    .ok_or_else(|| format!("malformed status line {:?}", line.lines().next()))?;
+                if (200..400).contains(&code) {
+                    Ok(())
+                } else {
+                    Err(format!("status {code}"))
+                }
+            }
+            Probe::Exec { .. } => Err("unsupported: exec probes need runtime exec support".into()),
+        }
+    }
+}
+
+fn connect(host: IpAddr, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    let s = TcpStream::connect_timeout(&SocketAddr::new(host, port), timeout)
+        .map_err(|e| format!("connect: {e}"))?;
+    s.set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    s.set_write_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Readiness,
+    Liveness,
+}
+
+#[derive(Debug, Clone)]
+struct State {
+    /// The container spec the state belongs to; a different wanted spec or a
+    /// container that is not running drops the state.
+    spec: Container,
+    next_due_ms: u64,
+    successes: u32,
+    failures: u32,
+    /// Readiness verdict (always false for liveness states).
+    ready: bool,
+}
+
+/// What one [`ProbeTracker::tick`] decided.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProbeOutcome {
+    /// `Stop` ops for containers whose liveness probe failed past the
+    /// threshold, sorted by key. Run them together with the normal plan; the
+    /// restart is counted and delayed by the [`RestartTracker`].
+    pub ops: Vec<Op>,
+    /// New status per Pod name, for every Pod bound to this Node that is
+    /// `Pending` or `Running`. The caller writes back the ones that differ.
+    pub status: BTreeMap<String, PodStatus>,
+}
+
+/// Probe state for all containers of a Node. In-memory only: after an agent
+/// restart every probe starts from scratch (a Pod is not ready until its
+/// probe passes again).
+#[derive(Debug, Default)]
+pub struct ProbeTracker {
+    cfg: ProbeConfig,
+    states: BTreeMap<(ContainerKey, Kind), State>,
+}
+
+impl ProbeTracker {
+    pub fn new(cfg: ProbeConfig) -> Self {
+        ProbeTracker {
+            cfg,
+            states: BTreeMap::new(),
+        }
+    }
+
+    /// Number of tracked probes (for leak tests).
+    pub fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    /// Run due probes and decide statuses; see the module docs.
+    pub fn tick(
+        &mut self,
+        node: &str,
+        pods: &[Pod],
+        running: &[RunningContainer],
+        restarts: &mut RestartTracker,
+        runner: &mut impl ProbeRunner,
+        now_ms: u64,
+    ) -> ProbeOutcome {
+        let want = wanted(node, pods);
+        // The containers that are up with exactly the wanted spec.
+        let live = |k: &ContainerKey, spec: &Container| {
+            running
+                .iter()
+                .any(|r| &r.key == k && r.state == ContainerState::Running && r.spec == *spec)
+        };
+        self.states
+            .retain(|(k, _), s| want.get(k).is_some_and(|c| s.spec == **c && live(k, c)));
+
+        let mut restart_keys: Vec<ContainerKey> = Vec::new();
+        for (key, spec) in &want {
+            if !live(key, spec) {
+                continue;
+            }
+            for (kind, probe) in [
+                (Kind::Readiness, &spec.readiness),
+                (Kind::Liveness, &spec.liveness),
+            ] {
+                let Some(probe) = probe else { continue };
+                let st = self
+                    .states
+                    .entry((key.clone(), kind))
+                    .or_insert_with(|| State {
+                        spec: (*spec).clone(),
+                        next_due_ms: now_ms,
+                        successes: 0,
+                        failures: 0,
+                        ready: false,
+                    });
+                if now_ms >= st.next_due_ms {
+                    st.next_due_ms = now_ms.saturating_add(self.cfg.period_ms);
+                    let ok = runner.run(key, probe, self.cfg.timeout_ms).is_ok();
+                    record(&self.cfg, kind, st, ok);
+                }
+                if kind == Kind::Liveness && st.failures >= self.cfg.liveness_failure_threshold {
+                    restart_keys.push(key.clone());
+                }
+            }
+        }
+
+        // A container past its liveness threshold: restart it, or give up.
+        let mut ops = Vec::new();
+        let mut failed_keys: Vec<ContainerKey> = Vec::new();
+        for key in restart_keys {
+            if restarts.restart_count(&key) >= self.cfg.max_restarts {
+                failed_keys.push(key);
+            } else {
+                restarts.request_restart(&key, want[&key], now_ms);
+                self.states.remove(&(key.clone(), Kind::Liveness));
+                self.states.remove(&(key.clone(), Kind::Readiness));
+                ops.push(Op::Stop(key));
+            }
+        }
+        // Exited containers whose restart budget is spent.
+        for (key, spec) in &want {
+            let exited = running.iter().any(|r| {
+                &r.key == key
+                    && matches!(r.state, ContainerState::Exited { .. })
+                    && r.spec == **spec
+            });
+            if exited && restarts.restart_count(key) >= self.cfg.max_restarts {
+                failed_keys.push(key.clone());
+            }
+        }
+
+        let mut status = BTreeMap::new();
+        for pod in pods.iter().filter(|p| {
+            p.spec.node_name.as_deref() == Some(node)
+                && matches!(p.status.phase, PodPhase::Pending | PodPhase::Running)
+        }) {
+            let name = &pod.metadata.name;
+            let failed = failed_keys.iter().any(|k| &k.pod == name);
+            let all_live = pod.spec.containers.iter().all(|c| {
+                let k = ContainerKey {
+                    pod: name.clone(),
+                    container: c.name.clone(),
+                };
+                live(&k, c)
+            });
+            let all_ready = pod.spec.containers.iter().all(|c| {
+                c.readiness.is_none()
+                    || self
+                        .states
+                        .get(&(
+                            ContainerKey {
+                                pod: name.clone(),
+                                container: c.name.clone(),
+                            },
+                            Kind::Readiness,
+                        ))
+                        .is_some_and(|s| s.ready)
+            });
+            let st = if failed {
+                PodStatus {
+                    phase: PodPhase::Failed,
+                    ready: false,
+                }
+            } else if all_live {
+                PodStatus {
+                    phase: PodPhase::Running,
+                    ready: all_ready,
+                }
+            } else {
+                PodStatus {
+                    phase: pod.status.phase,
+                    ready: false,
+                }
+            };
+            status.insert(name.clone(), st);
+        }
+
+        ops.sort_by(|a, b| match (a, b) {
+            (Op::Stop(a), Op::Stop(b)) => a.cmp(b),
+            _ => std::cmp::Ordering::Equal,
+        });
+        ProbeOutcome { ops, status }
+    }
+}
+
+fn record(cfg: &ProbeConfig, kind: Kind, st: &mut State, ok: bool) {
+    if ok {
+        st.successes = st.successes.saturating_add(1);
+        st.failures = 0;
+        if kind == Kind::Readiness && st.successes >= cfg.readiness_success_threshold {
+            st.ready = true;
+        }
+    } else {
+        st.failures = st.failures.saturating_add(1);
+        st.successes = 0;
+        if kind == Kind::Readiness && st.failures >= cfg.readiness_failure_threshold {
+            st.ready = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backoff::{plan_with_backoff, BackoffConfig};
+    use crate::sync::{apply, fake::FakeRuntime, ContainerRuntime};
+    use fleetr_api::types::{ObjectMeta, PodSpec};
+    use std::collections::VecDeque;
+    use std::net::TcpListener;
+    use std::thread;
+
+    const NODE: &str = "n1";
+    const BACKOFF: BackoffConfig = BackoffConfig {
+        base_ms: 1_000,
+        cap_ms: 8_000,
+        stable_ms: 600_000,
+    };
+
+    /// Replays scripted results per probe kind; counts runs.
+    #[derive(Default)]
+    struct Script {
+        results: VecDeque<bool>,
+        default: bool,
+        runs: usize,
+    }
+
+    impl ProbeRunner for Script {
+        fn run(&mut self, _k: &ContainerKey, _p: &Probe, _t: u64) -> ProbeResult {
+            self.runs += 1;
+            if self.results.pop_front().unwrap_or(self.default) {
+                Ok(())
+            } else {
+                Err("scripted failure".into())
+            }
+        }
+    }
+
+    fn script(default: bool, results: &[bool]) -> Script {
+        Script {
+            results: results.iter().copied().collect(),
+            default,
+            runs: 0,
+        }
+    }
+
+    fn tcp() -> Option<Probe> {
+        Some(Probe::Tcp { port: 80 })
+    }
+
+    fn pod(readiness: Option<Probe>, liveness: Option<Probe>) -> Pod {
+        Pod {
+            metadata: ObjectMeta {
+                name: "p".into(),
+                ..Default::default()
+            },
+            spec: PodSpec {
+                containers: vec![Container {
+                    name: "a".into(),
+                    image: "img".into(),
+                    readiness,
+                    liveness,
+                    ..Default::default()
+                }],
+                node_name: Some(NODE.into()),
+                ..Default::default()
+            },
+            status: PodStatus::default(),
+        }
+    }
+
+    fn key() -> ContainerKey {
+        ContainerKey {
+            pod: "p".into(),
+            container: "a".into(),
+        }
+    }
+
+    fn cfg() -> ProbeConfig {
+        ProbeConfig {
+            period_ms: 100,
+            timeout_ms: 50,
+            ..ProbeConfig::default()
+        }
+    }
+
+    struct H {
+        rt: FakeRuntime,
+        restarts: RestartTracker,
+        probes: ProbeTracker,
+        pod: Pod,
+    }
+
+    impl H {
+        fn new(pod: Pod, cfg: ProbeConfig) -> Self {
+            H {
+                rt: FakeRuntime::default(),
+                restarts: RestartTracker::new(BACKOFF),
+                probes: ProbeTracker::new(cfg),
+                pod,
+            }
+        }
+
+        /// One agent pass: probes, store the status, plan with backoff, apply.
+        fn tick(&mut self, now: u64, runner: &mut Script) -> (ProbeOutcome, Vec<Op>) {
+            let pods = [self.pod.clone()];
+            let out = self.probes.tick(
+                NODE,
+                &pods,
+                &self.rt.list(),
+                &mut self.restarts,
+                runner,
+                now,
+            );
+            if let Some(s) = out.status.get("p") {
+                self.pod.status = s.clone();
+            }
+            let mut ops = out.ops.clone();
+            ops.extend(plan_with_backoff(
+                NODE,
+                std::slice::from_ref(&self.pod),
+                &self.rt.list(),
+                &mut self.restarts,
+                now,
+            ));
+            // Stop each key once, like the agent would after de-duplication.
+            ops.dedup();
+            let failed = apply(&mut self.rt, ops.clone());
+            assert!(failed.is_empty(), "{failed:?}");
+            (out, ops)
+        }
+    }
+
+    #[test]
+    fn readiness_gates_ready_and_is_revocable() {
+        let mut h = H::new(pod(tcp(), None), cfg());
+        let mut r = script(false, &[false, true, true, false]);
+        // t=0: container is started by the first pass; probes need it running.
+        h.tick(0, &mut r);
+        assert_eq!(h.pod.status.phase, PodPhase::Pending);
+        // Running but readiness failing: Running, not ready.
+        h.tick(100, &mut r);
+        assert_eq!(
+            h.pod.status,
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: false
+            }
+        );
+        // Passing: ready.
+        h.tick(200, &mut r);
+        assert!(h.pod.status.ready);
+        h.tick(300, &mut r);
+        assert!(h.pod.status.ready);
+        // Failing again: not ready, still Running, and no restart.
+        let (out, ops) = h.tick(400, &mut r);
+        assert_eq!(
+            h.pod.status,
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: false
+            }
+        );
+        assert!(out.ops.is_empty() && ops.is_empty(), "{ops:?}");
+    }
+
+    #[test]
+    fn probes_respect_the_period() {
+        let mut h = H::new(pod(tcp(), None), cfg());
+        let mut r = script(true, &[]);
+        h.tick(0, &mut r); // start
+        h.tick(10, &mut r); // first run: immediate
+        assert_eq!(r.runs, 1);
+        h.tick(50, &mut r);
+        h.tick(109, &mut r);
+        assert_eq!(r.runs, 1);
+        h.tick(110, &mut r);
+        assert_eq!(r.runs, 2);
+    }
+
+    #[test]
+    fn container_without_probes_is_ready_when_running() {
+        let mut h = H::new(pod(None, None), cfg());
+        let mut r = script(false, &[]);
+        h.tick(0, &mut r);
+        assert_eq!(h.pod.status.phase, PodPhase::Pending);
+        assert!(!h.pod.status.ready);
+        h.tick(100, &mut r);
+        assert_eq!(
+            h.pod.status,
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: true
+            }
+        );
+        assert_eq!(r.runs, 0);
+        assert!(h.probes.is_empty());
+    }
+
+    #[test]
+    fn readiness_thresholds_are_consecutive() {
+        let c = ProbeConfig {
+            readiness_success_threshold: 2,
+            readiness_failure_threshold: 2,
+            ..cfg()
+        };
+        let mut h = H::new(pod(tcp(), None), c);
+        let mut r = script(false, &[true, false, true, true, false, true, false, false]);
+        let mut seen = Vec::new();
+        for i in 0..9u64 {
+            h.tick(i * 100, &mut r);
+            seen.push(h.pod.status.ready);
+        }
+        // tick0 starts the container; probes then: T F T T F T F F
+        assert_eq!(
+            seen,
+            vec![false, false, false, false, true, true, true, true, false]
+        );
+    }
+
+    #[test]
+    fn liveness_restarts_once_after_threshold_via_backoff() {
+        let mut h = H::new(pod(None, tcp()), cfg());
+        // Threshold 3: F F T F F F -> only the last three consecutive failures count.
+        let mut r = script(false, &[false, false, true, false, false, false]);
+        h.tick(0, &mut r); // start
+        for (i, t) in [100u64, 200, 300, 400, 500].into_iter().enumerate() {
+            let (out, _) = h.tick(t, &mut r);
+            assert!(out.ops.is_empty(), "restart too early at tick {i}");
+            assert!(h
+                .rt
+                .list()
+                .iter()
+                .any(|c| c.state == ContainerState::Running));
+        }
+        // 3rd consecutive failure -> exactly one Stop; start is delayed.
+        let (out, _) = h.tick(600, &mut r);
+        assert_eq!(out.ops, vec![Op::Stop(key())]);
+        assert!(h.rt.list().is_empty());
+        assert_eq!(h.restarts.backoff_until(&key()), Some(1_600));
+        let (out, ops) = h.tick(700, &mut r);
+        assert!(out.ops.is_empty() && ops.is_empty());
+        let (_, ops) = h.tick(1_600, &mut r);
+        assert!(matches!(ops.as_slice(), [Op::Start { .. }]));
+        assert_eq!(h.restarts.restart_count(&key()), 1);
+        // The new container starts with fresh probe state, no immediate re-kill.
+        let (out, _) = h.tick(1_700, &mut r);
+        assert!(out.ops.is_empty());
+        assert_eq!(h.restarts.restart_count(&key()), 1);
+    }
+
+    #[test]
+    fn a_stop_that_was_not_applied_is_not_counted_twice() {
+        let c = ProbeConfig {
+            liveness_failure_threshold: 1,
+            ..cfg()
+        };
+        let mut h = H::new(pod(None, tcp()), c);
+        let mut r = script(false, &[]);
+        h.tick(0, &mut r);
+        let pods = [h.pod.clone()];
+        let o1 = h
+            .probes
+            .tick(NODE, &pods, &h.rt.list(), &mut h.restarts, &mut r, 100);
+        assert_eq!(o1.ops, vec![Op::Stop(key())]);
+        // The caller dropped the Stop: container still running.
+        let o2 = h
+            .probes
+            .tick(NODE, &pods, &h.rt.list(), &mut h.restarts, &mut r, 300);
+        assert_eq!(o2.ops, vec![Op::Stop(key())]);
+        h.rt.stop(&key()).unwrap();
+        plan_with_backoff(NODE, &pods, &h.rt.list(), &mut h.restarts, 1_100);
+        assert_eq!(h.restarts.restart_count(&key()), 1);
+    }
+
+    #[test]
+    fn exhausted_restart_budget_fails_the_pod_and_stops_restarts() {
+        let c = ProbeConfig {
+            max_restarts: 2,
+            ..cfg()
+        };
+        let mut h = H::new(pod(None, None), c);
+        let mut r = script(true, &[]);
+        let mut now = 0;
+        h.tick(now, &mut r);
+        // Two crashes are restarted.
+        for expected in 1..=2 {
+            h.rt.exit(&key(), 1);
+            now += 10;
+            h.tick(now, &mut r);
+            now = h.restarts.backoff_until(&key()).unwrap();
+            h.tick(now, &mut r);
+            assert_eq!(h.restarts.restart_count(&key()), expected);
+            h.tick(now + 1, &mut r); // status is decided from the listing before the plan
+            assert_eq!(h.pod.status.phase, PodPhase::Running);
+        }
+        // The third crash exceeds the budget: Failed, container removed, no Start.
+        h.rt.exit(&key(), 1);
+        let (_, ops) = h.tick(now + 10, &mut r);
+        assert_eq!(
+            h.pod.status,
+            PodStatus {
+                phase: PodPhase::Failed,
+                ready: false
+            }
+        );
+        assert!(
+            !ops.iter().any(|o| matches!(o, Op::Start { .. })),
+            "{ops:?}"
+        );
+        for t in [now + 20, now + 100_000] {
+            let (_, ops) = h.tick(t, &mut r);
+            assert!(ops.is_empty(), "{ops:?}");
+        }
+        assert!(h.rt.list().is_empty());
+        assert_eq!(h.restarts.restart_count(&key()), 0); // entry dropped with the Pod
+    }
+
+    #[test]
+    fn liveness_failures_past_the_budget_fail_the_pod() {
+        let c = ProbeConfig {
+            max_restarts: 1,
+            liveness_failure_threshold: 1,
+            ..cfg()
+        };
+        let mut h = H::new(pod(None, tcp()), c);
+        let mut r = script(false, &[]);
+        h.tick(0, &mut r);
+        let (out, _) = h.tick(100, &mut r); // 1st failure -> restart
+        assert_eq!(out.ops, vec![Op::Stop(key())]);
+        h.tick(1_100, &mut r); // restarted (count 1)
+        assert_eq!(h.restarts.restart_count(&key()), 1);
+        let (out, ops) = h.tick(1_200, &mut r); // fails again, budget spent
+        assert!(out.ops.is_empty());
+        assert_eq!(h.pod.status.phase, PodPhase::Failed);
+        assert_eq!(ops, vec![Op::Stop(key())]); // plan cleans it up, nothing starts
+        assert!(h.rt.list().is_empty());
+    }
+
+    #[test]
+    fn exec_probe_fails_explicitly() {
+        let mut runner = NetProbeRunner::default();
+        let err = runner
+            .run(
+                &key(),
+                &Probe::Exec {
+                    command: vec!["true".into()],
+                },
+                100,
+            )
+            .unwrap_err();
+        assert!(err.contains("unsupported"), "{err}");
+        // Through the tracker: an exec readiness probe never makes the Pod ready.
+        struct Real(NetProbeRunner);
+        impl ProbeRunner for Real {
+            fn run(&mut self, k: &ContainerKey, p: &Probe, t: u64) -> ProbeResult {
+                self.0.run(k, p, t)
+            }
+        }
+        let pod = pod(
+            Some(Probe::Exec {
+                command: vec!["true".into()],
+            }),
+            None,
+        );
+        let mut rt = FakeRuntime::default();
+        rt.start(&key(), &pod.spec.containers[0]).unwrap();
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let out = probes.tick(NODE, &[pod], &rt.list(), &mut rs, &mut Real(runner), 0);
+        assert_eq!(
+            out.status["p"],
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: false
+            }
+        );
+    }
+
+    /// Accept connections and answer with `reply` (None: accept and stay silent).
+    fn serve(reply: Option<&'static str>) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for s in l.incoming() {
+                let Ok(mut s) = s else { break };
+                if let Some(r) = reply {
+                    let mut buf = [0u8; 256];
+                    let _ = s.read(&mut buf);
+                    assert!(buf.starts_with(b"GET /healthz HTTP/1.0\r\n"));
+                    let _ = s.write_all(r.as_bytes());
+                } else {
+                    held.push(s); // never answer
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn tcp_runner_connects_or_fails() {
+        let mut r = NetProbeRunner::default();
+        let port = serve(Some("HTTP/1.0 200 OK\r\n\r\n"));
+        assert!(r.run(&key(), &Probe::Tcp { port }, 500).is_ok());
+        let closed = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert!(r.run(&key(), &Probe::Tcp { port: closed }, 500).is_err());
+    }
+
+    #[test]
+    fn http_runner_judges_the_status_line() {
+        let mut r = NetProbeRunner::default();
+        let http = |port| Probe::Http {
+            path: "/healthz".into(),
+            port,
+        };
+        for (reply, ok) in [
+            ("HTTP/1.1 200 OK\r\n\r\n", true),
+            ("HTTP/1.1 302 Found\r\nLocation: /x\r\n\r\n", true),
+            ("HTTP/1.1 199 Odd\r\n\r\n", false),
+            ("HTTP/1.1 404 Not Found\r\n\r\n", false),
+            ("HTTP/1.1 500 Oops\r\n\r\n", false),
+            ("garbage\r\n\r\n", false),
+        ] {
+            let port = serve(Some(reply));
+            assert_eq!(r.run(&key(), &http(port), 500).is_ok(), ok, "{reply}");
+        }
+    }
+
+    #[test]
+    fn http_runner_times_out_on_a_silent_server() {
+        let mut r = NetProbeRunner::default();
+        let port = serve(None);
+        let start = std::time::Instant::now();
+        let err = r
+            .run(
+                &key(),
+                &Probe::Http {
+                    path: "/healthz".into(),
+                    port,
+                },
+                150,
+            )
+            .unwrap_err();
+        assert!(err.starts_with("read"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn state_follows_the_container_lifecycle() {
+        let mut h = H::new(pod(tcp(), tcp()), cfg());
+        let mut r = script(true, &[]);
+        h.tick(0, &mut r);
+        h.tick(100, &mut r);
+        assert_eq!(h.probes.len(), 2);
+        assert!(h.pod.status.ready);
+        // A crash drops the state, so a restarted container is not ready until
+        // its probe passes again.
+        h.rt.exit(&key(), 1);
+        h.tick(150, &mut r);
+        assert!(h.probes.is_empty());
+        assert!(!h.pod.status.ready);
+        // Pod gone: no leak.
+        let mut empty = Vec::<Pod>::new();
+        empty.clear();
+        let out = h
+            .probes
+            .tick(NODE, &empty, &h.rt.list(), &mut h.restarts, &mut r, 200);
+        assert!(out.status.is_empty() && h.probes.is_empty());
+    }
+}
