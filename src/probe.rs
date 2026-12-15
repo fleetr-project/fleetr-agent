@@ -329,16 +329,19 @@ impl ProbeTracker {
                 PodStatus {
                     phase: PodPhase::Failed,
                     ready: false,
+                    ..Default::default()
                 }
             } else if all_live {
                 PodStatus {
                     phase: PodPhase::Running,
                     ready: all_ready,
+                    ..Default::default()
                 }
             } else {
                 PodStatus {
                     phase: pod.status.phase,
                     ready: false,
+                    ..Default::default()
                 }
             };
             status.insert(name.clone(), st);
@@ -512,7 +515,8 @@ mod tests {
             h.pod.status,
             PodStatus {
                 phase: PodPhase::Running,
-                ready: false
+                ready: false,
+                ..Default::default()
             }
         );
         // Passing: ready.
@@ -526,7 +530,8 @@ mod tests {
             h.pod.status,
             PodStatus {
                 phase: PodPhase::Running,
-                ready: false
+                ready: false,
+                ..Default::default()
             }
         );
         assert!(out.ops.is_empty() && ops.is_empty(), "{ops:?}");
@@ -558,7 +563,8 @@ mod tests {
             h.pod.status,
             PodStatus {
                 phase: PodPhase::Running,
-                ready: true
+                ready: true,
+                ..Default::default()
             }
         );
         assert_eq!(r.runs, 0);
@@ -669,7 +675,8 @@ mod tests {
             h.pod.status,
             PodStatus {
                 phase: PodPhase::Failed,
-                ready: false
+                ready: false,
+                ..Default::default()
             }
         );
         assert!(
@@ -740,7 +747,8 @@ mod tests {
             out.status["p"],
             PodStatus {
                 phase: PodPhase::Running,
-                ready: false
+                ready: false,
+                ..Default::default()
             }
         );
     }
@@ -866,7 +874,8 @@ mod tests {
             h.pod.status,
             PodStatus {
                 phase: PodPhase::Running,
-                ready: false
+                ready: false,
+                ..Default::default()
             }
         );
     }
@@ -893,7 +902,8 @@ mod tests {
             out.status["p"],
             PodStatus {
                 phase: PodPhase::Pending,
-                ready: false
+                ready: false,
+                ..Default::default()
             }
         );
         // Both run; "a" passes, "b" fails (probes run in key order: a, b).
@@ -911,7 +921,8 @@ mod tests {
             out.status["p"],
             PodStatus {
                 phase: PodPhase::Running,
-                ready: false
+                ready: false,
+                ..Default::default()
             }
         );
         // Both pass: ready.
@@ -927,7 +938,8 @@ mod tests {
             out.status["p"],
             PodStatus {
                 phase: PodPhase::Running,
-                ready: true
+                ready: true,
+                ..Default::default()
             }
         );
         // "b" exits: no longer Running+ready (phase kept, not ready).
@@ -939,7 +951,8 @@ mod tests {
             out.status["p"],
             PodStatus {
                 phase: PodPhase::Running,
-                ready: false
+                ready: false,
+                ..Default::default()
             }
         );
         // A probe-less sibling does not make a failing container ready.
@@ -978,14 +991,16 @@ mod tests {
             out.status["sick"],
             PodStatus {
                 phase: PodPhase::Failed,
-                ready: false
+                ready: false,
+                ..Default::default()
             }
         );
         assert_eq!(
             out.status["well"],
             PodStatus {
                 phase: PodPhase::Running,
-                ready: true
+                ready: true,
+                ..Default::default()
             }
         );
         assert!(!out.status.contains_key("other"));
@@ -1084,7 +1099,8 @@ mod tests {
             out.status["p"],
             PodStatus {
                 phase: PodPhase::Running,
-                ready: false
+                ready: false,
+                ..Default::default()
             }
         );
     }
