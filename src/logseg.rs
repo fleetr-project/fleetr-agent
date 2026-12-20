@@ -16,7 +16,7 @@
 //! This is the agent's I/O shell, not a sans-IO core: it reads and writes files.
 
 use crate::sync::{ContainerKey, ContainerRuntime, RuntimeError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -300,14 +300,20 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+/// Reject a Pod or container name that is not a safe single path component.
+fn check_name(name: &str) -> Result<(), LogError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        return Err(LogError::BadName(name.to_string()));
+    }
+    Ok(())
+}
+
 /// Segment logs for every container on this Node, fed from the runtime's
 /// output streams.
 #[derive(Debug)]
 pub struct PodLogs {
     root: PathBuf,
     caps: Caps,
-    // shortcut: writers of removed containers stay open until the agent
-    // restarts; drop them when Pod deletion is wired to log cleanup.
     writers: BTreeMap<ContainerKey, SegmentWriter>,
 }
 
@@ -322,12 +328,61 @@ impl PodLogs {
 
     /// `<root>/<pod>/<container>`, rejecting names that could escape `root`.
     pub fn dir(&self, key: &ContainerKey) -> Result<PathBuf, LogError> {
-        for name in [&key.pod, &key.container] {
-            if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
-                return Err(LogError::BadName(name.clone()));
+        check_name(&key.pod)?;
+        check_name(&key.container)?;
+        Ok(self.root.join(&key.pod).join(&key.container))
+    }
+
+    /// Remove every segment of `pod` and drop its writers, so a Pod later
+    /// recreated under the same name starts a fresh stream at offset 0
+    /// instead of appending through a writer whose directory is gone.
+    /// Idempotent: a missing directory (never pumped, already removed, or
+    /// partial state left by a crashed agent) is not an error.
+    pub fn remove_pod(&mut self, pod: &str) -> Result<(), LogError> {
+        check_name(pod)?;
+        self.writers.retain(|key, _| key.pod != pod);
+        match fs::remove_dir_all(self.root.join(pod)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r.map_err(LogError::from),
+        }
+    }
+
+    /// Remove the log directory of every Pod under the root that is not in
+    /// `keep`, including directories left by a previous agent process (the
+    /// writers map is empty after a restart, so the root is scanned).
+    /// Continues past failures and returns them by Pod name. A missing root
+    /// is not an error. Call only once the Pod's containers have stopped:
+    /// a still-listed container would recreate its directory on the next
+    /// [`PodLogs::pump`].
+    pub fn reclaim_except(&mut self, keep: &BTreeSet<String>) -> Vec<(String, LogError)> {
+        let mut failed = Vec::new();
+        let entries = match fs::read_dir(&self.root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return failed,
+            Err(e) => return vec![(String::new(), LogError::from(e))],
+            Ok(entries) => entries,
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    failed.push((String::new(), LogError::from(e)));
+                    continue;
+                }
+            };
+            // Only Pod directories are reclaimed; anything else under the
+            // root is not ours to delete.
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let pod = entry.file_name().to_string_lossy().into_owned();
+            if keep.contains(&pod) {
+                continue;
+            }
+            if let Err(e) = self.remove_pod(&pod) {
+                failed.push((pod, e));
             }
         }
-        Ok(self.root.join(&key.pod).join(&key.container))
+        failed
     }
 
     /// Drain new output of every container the runtime lists into its
@@ -353,7 +408,17 @@ impl PodLogs {
             self.writers.insert(key.clone(), w);
         }
         let out = rt.take_output(key).map_err(LogError::Runtime)?;
-        self.writers.get_mut(key).unwrap().append(&out)
+        // Append in bounded chunks: one record larger than a segment could
+        // never be rotated out (the segment being written is never deleted),
+        // so a container that spews more than `total_bytes` between pumps
+        // would break the cap. Half a segment per record keeps every record
+        // rotatable while still coalescing ordinary output.
+        let chunk = (self.caps.segment_bytes / 2).max(1) as usize;
+        let writer = self.writers.get_mut(key).unwrap();
+        for part in out.chunks(chunk) {
+            writer.append(part)?;
+        }
+        Ok(())
     }
 
     pub fn read(&self, key: &ContainerKey, from: u64) -> Result<Vec<(u64, Vec<u8>)>, LogError> {
@@ -735,5 +800,128 @@ mod tests {
                 "{pod:?}/{container:?}"
             );
         }
+    }
+
+    fn started(rt: &mut FakeRuntime, pod: &str) -> ContainerKey {
+        let k = ContainerKey {
+            pod: pod.into(),
+            container: "c".into(),
+        };
+        let spec = Container {
+            name: "c".into(),
+            image: "img".into(),
+            ..Default::default()
+        };
+        rt.start(&k, &spec).unwrap();
+        k
+    }
+
+    #[test]
+    fn remove_pod_drops_writers_and_a_recreated_pod_starts_fresh() {
+        let root = tmp("remove-pod");
+        let mut rt = FakeRuntime::default();
+        let k = started(&mut rt, "p");
+        let mut logs = PodLogs::new(&root, BIG);
+        rt.emit(&k, b"old\n");
+        assert!(logs.pump(&mut rt).is_empty());
+        assert!(root.join("p").is_dir());
+
+        logs.remove_pod("p").unwrap();
+        assert!(!root.join("p").exists(), "log directory must be removed");
+        // Idempotent, including for a Pod that never had logs.
+        logs.remove_pod("p").unwrap();
+        logs.remove_pod("never-seen").unwrap();
+        // A name that could escape the root is refused, not deleted.
+        assert!(matches!(logs.remove_pod(".."), Err(LogError::BadName(_))));
+
+        // The same Pod name recreated: the dropped writer must not append
+        // into the removed directory; the stream restarts at offset 0 with
+        // only the new output.
+        rt.stop(&k).unwrap();
+        let k = started(&mut rt, "p");
+        rt.emit(&k, b"new\n");
+        assert!(logs.pump(&mut rt).is_empty());
+        // One drain is one record; the stream restarted at offset 0.
+        assert_eq!(
+            logs.read(&k, 0).unwrap(),
+            vec![(0, b"started img\nnew\n".to_vec())]
+        );
+    }
+
+    #[test]
+    fn reclaim_except_removes_unkept_and_orphaned_pod_dirs() {
+        let root = tmp("reclaim");
+        let mut rt = FakeRuntime::default();
+        let keep = started(&mut rt, "keep");
+        let gone = started(&mut rt, "gone");
+        {
+            let mut logs = PodLogs::new(&root, BIG);
+            assert!(logs.pump(&mut rt).is_empty());
+            assert!(root.join("keep").is_dir() && root.join("gone").is_dir());
+        }
+        // Partial state from a crashed agent: an empty Pod directory and a
+        // plain file that is not ours to delete.
+        fs::create_dir_all(root.join("partial")).unwrap();
+        fs::write(root.join("not-a-pod"), b"x").unwrap();
+
+        // The deleted Pod's container has stopped; only its logs remain.
+        rt.stop(&gone).unwrap();
+        // A restarted agent has no writers; reclaim still finds the orphans
+        // by scanning the root, keeps the listed Pod, and is idempotent.
+        let mut logs = PodLogs::new(&root, BIG);
+        let keep_set: BTreeSet<String> = ["keep".to_string()].into();
+        assert!(logs.reclaim_except(&keep_set).is_empty());
+        assert!(root.join("keep").is_dir());
+        assert!(!root.join("gone").exists());
+        assert!(!root.join("partial").exists());
+        assert!(root.join("not-a-pod").is_file());
+        assert!(logs.reclaim_except(&keep_set).is_empty());
+        // The kept Pod's stream continues without duplicating old records.
+        rt.emit(&keep, b"more\n");
+        assert!(logs.pump(&mut rt).is_empty());
+        assert!(!root.join("gone").exists(), "reclaim must not resurrect");
+        assert_eq!(
+            logs.read(&keep, 0).unwrap(),
+            vec![(0, b"started img\n".to_vec()), (1, b"more\n".to_vec())]
+        );
+
+        // A missing root is not an error.
+        let mut logs = PodLogs::new(tmp("reclaim-missing"), BIG);
+        assert!(logs.reclaim_except(&BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn pump_chunks_a_huge_drain_so_caps_hold() {
+        let root = tmp("pump-caps");
+        let caps = Caps {
+            segment_bytes: 64,
+            total_bytes: 128,
+        };
+        let mut rt = FakeRuntime::default();
+        let k = started(&mut rt, "p");
+        let mut logs = PodLogs::new(&root, caps);
+        // One drain far larger than the total cap: as a single record it
+        // could never be rotated out and the directory would exceed the cap.
+        for round in 0..5 {
+            rt.emit(&k, &vec![b'x'; 1_000]);
+            assert!(logs.pump(&mut rt).is_empty());
+            let dir = logs.dir(&k).unwrap();
+            let total: u64 = segments(&dir)
+                .unwrap()
+                .iter()
+                .map(|(_, p)| fs::metadata(p).unwrap().len())
+                .sum();
+            assert!(
+                total <= caps.total_bytes,
+                "total {total} over cap after round {round}"
+            );
+        }
+        // What remains is the tail of the stream, readable and gapless.
+        let got = logs.read(&k, 0).unwrap();
+        assert!(!got.is_empty());
+        for pair in got.windows(2) {
+            assert_eq!(pair[1].0, pair[0].0 + 1, "offsets must be gapless");
+        }
+        assert!(got.iter().all(|(_, payload)| payload.len() <= 32));
     }
 }
