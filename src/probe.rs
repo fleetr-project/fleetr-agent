@@ -37,10 +37,9 @@
 //! `Exited`; if it is not persisted before the backoff expires, the next plan
 //! restarts the container once more.
 //!
-//! Probes target `127.0.0.1` by default: until Pod networking exists,
-//! containers are assumed to share the host network namespace (hypothesis;
-//! verify by running a listening container under `fleetr-runtime` and
-//! probing its port).
+//! Probes dial the Pod IP the runtime reports for the Pod's containers.
+//! `host_network` Pods (and containers adopted from before Pod networking
+//! existed, which report no Pod IP) are probed on `127.0.0.1` instead.
 // shortcut: restart policy is always "Always", so `Succeeded` is not
 // reachable (an exit with code 0 is restarted like any other exit); revisit
 // when PodSpec grows a restartPolicy field.
@@ -97,36 +96,38 @@ pub type ProbeResult = Result<(), String>;
 
 /// Executes a probe against a container. The default is [`NetProbeRunner`].
 pub trait ProbeRunner {
-    fn run(&mut self, key: &ContainerKey, probe: &Probe, timeout_ms: u64) -> ProbeResult;
+    /// Run `probe` against the container at `host` (the Pod IP, or
+    /// `127.0.0.1` for `host_network` Pods).
+    fn run(
+        &mut self,
+        key: &ContainerKey,
+        host: IpAddr,
+        probe: &Probe,
+        timeout_ms: u64,
+    ) -> ProbeResult;
 }
 
 /// Std-only runner: `Tcp` connects, `Http` sends a `GET` and accepts a 2xx or
 /// 3xx status line (no TLS, no redirect following). `Exec` needs runtime exec
 /// support that does not exist yet, so it fails explicitly.
-#[derive(Debug, Clone)]
-pub struct NetProbeRunner {
-    pub host: IpAddr,
-}
-
-impl Default for NetProbeRunner {
-    fn default() -> Self {
-        NetProbeRunner {
-            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        }
-    }
-}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetProbeRunner;
 
 impl ProbeRunner for NetProbeRunner {
-    fn run(&mut self, _key: &ContainerKey, probe: &Probe, timeout_ms: u64) -> ProbeResult {
+    fn run(
+        &mut self,
+        _key: &ContainerKey,
+        host: IpAddr,
+        probe: &Probe,
+        timeout_ms: u64,
+    ) -> ProbeResult {
         let timeout = Duration::from_millis(timeout_ms.max(1));
         match probe {
-            Probe::Tcp { port } => connect(self.host, *port, timeout).map(|_| ()),
+            Probe::Tcp { port } => connect(host, *port, timeout).map(|_| ()),
             Probe::Http { path, port } => {
-                let mut s = connect(self.host, *port, timeout)?;
-                let req = format!(
-                    "GET {path} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
-                    self.host
-                );
+                let mut s = connect(host, *port, timeout)?;
+                let req =
+                    format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
                 s.write_all(req.as_bytes())
                     .map_err(|e| format!("write: {e}"))?;
                 let mut buf = [0u8; 64];
@@ -174,9 +175,11 @@ enum Kind {
 
 #[derive(Debug, Clone)]
 struct State {
-    /// The container spec the state belongs to; a different wanted spec or a
-    /// container that is not running drops the state.
+    /// The container spec the state belongs to; a different wanted spec (or
+    /// a flipped `host_network`) or a container that is not running drops
+    /// the state.
     spec: Container,
+    host_network: bool,
     next_due_ms: u64,
     successes: u32,
     failures: u32,
@@ -233,20 +236,41 @@ impl ProbeTracker {
         now_ms: u64,
     ) -> ProbeOutcome {
         let want = wanted(node, pods);
-        // The containers that are up with exactly the wanted spec.
-        let live = |k: &ContainerKey, spec: &Container| {
-            running
-                .iter()
-                .any(|r| &r.key == k && r.state == ContainerState::Running && r.spec == *spec)
+        // The containers that are up with exactly the wanted spec and
+        // network mode.
+        let live_entry = |k: &ContainerKey| {
+            running.iter().find(|r| {
+                &r.key == k
+                    && r.state == ContainerState::Running
+                    && want
+                        .get(k)
+                        .is_some_and(|w| r.spec == w.container && r.host_network == w.host_network)
+            })
         };
-        self.states
-            .retain(|(k, _), s| want.get(k).is_some_and(|c| s.spec == **c && live(k, c)));
+        let live = |k: &ContainerKey| live_entry(k).is_some();
+        self.states.retain(|(k, _), s| {
+            want.get(k).is_some_and(|w| {
+                s.spec == w.container && s.host_network == w.host_network && live(k)
+            })
+        });
 
         let mut restart_keys: Vec<ContainerKey> = Vec::new();
-        for (key, spec) in &want {
-            if !live(key, spec) {
+        for (key, w) in &want {
+            let spec = &w.container;
+            let Some(entry) = live_entry(key) else {
                 continue;
-            }
+            };
+            // Probe target: the Pod IP, except `host_network` Pods live in
+            // the host namespace. A non-host container reporting no Pod IP
+            // is a legacy adopted container from before Pod networking, so
+            // it is still reachable on loopback.
+            let host = if w.host_network {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                entry
+                    .pod_ip
+                    .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4)
+            };
             for (kind, probe) in [
                 (Kind::Readiness, &spec.readiness),
                 (Kind::Liveness, &spec.liveness),
@@ -256,7 +280,8 @@ impl ProbeTracker {
                     .states
                     .entry((key.clone(), kind))
                     .or_insert_with(|| State {
-                        spec: (*spec).clone(),
+                        spec: spec.clone(),
+                        host_network: w.host_network,
                         next_due_ms: now_ms,
                         successes: 0,
                         failures: 0,
@@ -264,7 +289,7 @@ impl ProbeTracker {
                     });
                 if now_ms >= st.next_due_ms {
                     st.next_due_ms = now_ms.saturating_add(self.cfg.period_ms);
-                    let ok = runner.run(key, probe, self.cfg.timeout_ms).is_ok();
+                    let ok = runner.run(key, host, probe, self.cfg.timeout_ms).is_ok();
                     record(&self.cfg, kind, st, ok);
                 }
                 if kind == Kind::Liveness && st.failures >= self.cfg.liveness_failure_threshold {
@@ -280,18 +305,19 @@ impl ProbeTracker {
             if restarts.restart_count(&key) >= self.cfg.max_restarts {
                 failed_keys.push(key);
             } else {
-                restarts.request_restart(&key, want[&key], now_ms);
+                restarts.request_restart(&key, &want[&key], now_ms);
                 self.states.remove(&(key.clone(), Kind::Liveness));
                 self.states.remove(&(key.clone(), Kind::Readiness));
                 ops.push(Op::Stop(key));
             }
         }
         // Exited containers whose restart budget is spent.
-        for (key, spec) in &want {
+        for (key, w) in &want {
             let exited = running.iter().any(|r| {
                 &r.key == key
                     && matches!(r.state, ContainerState::Exited { .. })
-                    && r.spec == **spec
+                    && r.spec == w.container
+                    && r.host_network == w.host_network
             });
             if exited && restarts.restart_count(key) >= self.cfg.max_restarts {
                 failed_keys.push(key.clone());
@@ -306,12 +332,24 @@ impl ProbeTracker {
             let name = &pod.metadata.name;
             let failed = failed_keys.iter().any(|k| &k.pod == name);
             let all_live = pod.spec.containers.iter().all(|c| {
-                let k = ContainerKey {
+                live(&ContainerKey {
                     pod: name.clone(),
                     container: c.name.clone(),
-                };
-                live(&k, c)
+                })
             });
+            // The Pod IP its running containers report; `host_network` Pods
+            // have none, and a `Failed` Pod's address is released.
+            let pod_ip = if failed || pod.spec.host_network {
+                None
+            } else {
+                running
+                    .iter()
+                    .filter(|r| {
+                        &r.key.pod == name && r.state == ContainerState::Running && !r.host_network
+                    })
+                    .find_map(|r| r.pod_ip)
+                    .map(|ip| ip.to_string())
+            };
             let all_ready = pod.spec.containers.iter().all(|c| {
                 c.readiness.is_none()
                     || self
@@ -329,18 +367,21 @@ impl ProbeTracker {
                 PodStatus {
                     phase: PodPhase::Failed,
                     ready: false,
+                    pod_ip: None,
                     ..Default::default()
                 }
             } else if all_live {
                 PodStatus {
                     phase: PodPhase::Running,
                     ready: all_ready,
+                    pod_ip,
                     ..Default::default()
                 }
             } else {
                 PodStatus {
                     phase: pod.status.phase,
                     ready: false,
+                    pod_ip,
                     ..Default::default()
                 }
             };
@@ -375,6 +416,7 @@ fn record(cfg: &ProbeConfig, kind: Kind, st: &mut State, ok: bool) {
 mod tests {
     use super::*;
     use crate::backoff::{plan_with_backoff, BackoffConfig};
+    use crate::net::PodNetwork;
     use crate::sync::{apply, fake::FakeRuntime, ContainerRuntime};
     use fleetr_api::types::{ObjectMeta, PodSpec};
     use std::collections::VecDeque;
@@ -382,6 +424,13 @@ mod tests {
     use std::thread;
 
     const NODE: &str = "n1";
+
+    fn fake() -> FakeRuntime {
+        let mut rt = FakeRuntime::default();
+        rt.ensure_network(Some(&PodNetwork::parse("10.244.0.0/24", 1500).unwrap()))
+            .unwrap();
+        rt
+    }
     const BACKOFF: BackoffConfig = BackoffConfig {
         base_ms: 1_000,
         cap_ms: 8_000,
@@ -394,11 +443,13 @@ mod tests {
         results: VecDeque<bool>,
         default: bool,
         runs: usize,
+        hosts: Vec<IpAddr>,
     }
 
     impl ProbeRunner for Script {
-        fn run(&mut self, _k: &ContainerKey, _p: &Probe, _t: u64) -> ProbeResult {
+        fn run(&mut self, _k: &ContainerKey, host: IpAddr, _p: &Probe, _t: u64) -> ProbeResult {
             self.runs += 1;
+            self.hosts.push(host);
             if self.results.pop_front().unwrap_or(self.default) {
                 Ok(())
             } else {
@@ -412,6 +463,7 @@ mod tests {
             results: results.iter().copied().collect(),
             default,
             runs: 0,
+            hosts: Vec::new(),
         }
     }
 
@@ -465,7 +517,7 @@ mod tests {
     impl H {
         fn new(pod: Pod, cfg: ProbeConfig) -> Self {
             H {
-                rt: FakeRuntime::default(),
+                rt: fake(),
                 restarts: RestartTracker::new(BACKOFF),
                 probes: ProbeTracker::new(cfg),
                 pod,
@@ -493,6 +545,7 @@ mod tests {
                 &self.rt.list(),
                 &mut self.restarts,
                 now,
+                true,
             ));
             // Stop each key once, like the agent would after de-duplication.
             ops.dedup();
@@ -516,6 +569,7 @@ mod tests {
             PodStatus {
                 phase: PodPhase::Running,
                 ready: false,
+                pod_ip: Some("10.244.0.2".into()),
                 ..Default::default()
             }
         );
@@ -531,6 +585,7 @@ mod tests {
             PodStatus {
                 phase: PodPhase::Running,
                 ready: false,
+                pod_ip: Some("10.244.0.2".into()),
                 ..Default::default()
             }
         );
@@ -564,6 +619,7 @@ mod tests {
             PodStatus {
                 phase: PodPhase::Running,
                 ready: true,
+                pod_ip: Some("10.244.0.2".into()),
                 ..Default::default()
             }
         );
@@ -643,7 +699,7 @@ mod tests {
             .tick(NODE, &pods, &h.rt.list(), &mut h.restarts, &mut r, 300);
         assert_eq!(o2.ops, vec![Op::Stop(key())]);
         h.rt.stop(&key()).unwrap();
-        plan_with_backoff(NODE, &pods, &h.rt.list(), &mut h.restarts, 1_100);
+        plan_with_backoff(NODE, &pods, &h.rt.list(), &mut h.restarts, 1_100, true);
         assert_eq!(h.restarts.restart_count(&key()), 1);
     }
 
@@ -714,10 +770,11 @@ mod tests {
 
     #[test]
     fn exec_probe_fails_explicitly() {
-        let mut runner = NetProbeRunner::default();
+        let mut runner = NetProbeRunner;
         let err = runner
             .run(
                 &key(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
                 &Probe::Exec {
                     command: vec!["true".into()],
                 },
@@ -728,8 +785,8 @@ mod tests {
         // Through the tracker: an exec readiness probe never makes the Pod ready.
         struct Real(NetProbeRunner);
         impl ProbeRunner for Real {
-            fn run(&mut self, k: &ContainerKey, p: &Probe, t: u64) -> ProbeResult {
-                self.0.run(k, p, t)
+            fn run(&mut self, k: &ContainerKey, host: IpAddr, p: &Probe, t: u64) -> ProbeResult {
+                self.0.run(k, host, p, t)
             }
         }
         let pod = pod(
@@ -738,8 +795,8 @@ mod tests {
             }),
             None,
         );
-        let mut rt = FakeRuntime::default();
-        rt.start(&key(), &pod.spec.containers[0]).unwrap();
+        let mut rt = fake();
+        rt.start(&key(), &pod.spec.containers[0], false).unwrap();
         let mut probes = ProbeTracker::new(cfg());
         let mut rs = RestartTracker::new(BACKOFF);
         let out = probes.tick(NODE, &[pod], &rt.list(), &mut rs, &mut Real(runner), 0);
@@ -748,6 +805,7 @@ mod tests {
             PodStatus {
                 phase: PodPhase::Running,
                 ready: false,
+                pod_ip: Some("10.244.0.2".into()),
                 ..Default::default()
             }
         );
@@ -776,19 +834,33 @@ mod tests {
 
     #[test]
     fn tcp_runner_connects_or_fails() {
-        let mut r = NetProbeRunner::default();
+        let mut r = NetProbeRunner;
         let port = serve(Some("HTTP/1.0 200 OK\r\n\r\n"));
-        assert!(r.run(&key(), &Probe::Tcp { port }, 500).is_ok());
+        assert!(r
+            .run(
+                &key(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                &Probe::Tcp { port },
+                500
+            )
+            .is_ok());
         let closed = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        assert!(r.run(&key(), &Probe::Tcp { port: closed }, 500).is_err());
+        assert!(r
+            .run(
+                &key(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                &Probe::Tcp { port: closed },
+                500
+            )
+            .is_err());
     }
 
     #[test]
     fn http_runner_judges_the_status_line() {
-        let mut r = NetProbeRunner::default();
+        let mut r = NetProbeRunner;
         let http = |port| Probe::Http {
             path: "/healthz".into(),
             port,
@@ -803,18 +875,24 @@ mod tests {
             ("garbage\r\n\r\n", false),
         ] {
             let port = serve(Some(reply));
-            assert_eq!(r.run(&key(), &http(port), 500).is_ok(), ok, "{reply}");
+            assert_eq!(
+                r.run(&key(), IpAddr::V4(Ipv4Addr::LOCALHOST), &http(port), 500)
+                    .is_ok(),
+                ok,
+                "{reply}"
+            );
         }
     }
 
     #[test]
     fn http_runner_times_out_on_a_silent_server() {
-        let mut r = NetProbeRunner::default();
+        let mut r = NetProbeRunner;
         let port = serve(None);
         let start = std::time::Instant::now();
         let err = r
             .run(
                 &key(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
                 &Probe::Http {
                     path: "/healthz".into(),
                     port,
@@ -875,6 +953,7 @@ mod tests {
             PodStatus {
                 phase: PodPhase::Running,
                 ready: false,
+                pod_ip: Some("10.244.0.2".into()),
                 ..Default::default()
             }
         );
@@ -884,11 +963,12 @@ mod tests {
     fn pod_is_ready_only_when_every_container_is_ready_and_running() {
         // "a" has a passing readiness probe, "b" a failing one.
         let pod = multi_pod("p", NODE, vec![ctr("a", tcp()), ctr("b", tcp())]);
-        let mut rt = FakeRuntime::default();
+        let mut rt = fake();
         let mut rs = RestartTracker::new(BACKOFF);
         let mut probes = ProbeTracker::new(cfg());
         // Only "a" runs: not Running (Pending stays Pending), not ready.
-        rt.start(&ck("p", "a"), &pod.spec.containers[0]).unwrap();
+        rt.start(&ck("p", "a"), &pod.spec.containers[0], false)
+            .unwrap();
         let mut ok = script(true, &[]);
         let out = probes.tick(
             NODE,
@@ -903,11 +983,13 @@ mod tests {
             PodStatus {
                 phase: PodPhase::Pending,
                 ready: false,
+                pod_ip: Some("10.244.0.2".into()),
                 ..Default::default()
             }
         );
         // Both run; "a" passes, "b" fails (probes run in key order: a, b).
-        rt.start(&ck("p", "b"), &pod.spec.containers[1]).unwrap();
+        rt.start(&ck("p", "b"), &pod.spec.containers[1], false)
+            .unwrap();
         let mut mixed = script(false, &[true, false]);
         let out = probes.tick(
             NODE,
@@ -922,6 +1004,7 @@ mod tests {
             PodStatus {
                 phase: PodPhase::Running,
                 ready: false,
+                pod_ip: Some("10.244.0.2".into()),
                 ..Default::default()
             }
         );
@@ -939,6 +1022,7 @@ mod tests {
             PodStatus {
                 phase: PodPhase::Running,
                 ready: true,
+                pod_ip: Some("10.244.0.2".into()),
                 ..Default::default()
             }
         );
@@ -952,14 +1036,15 @@ mod tests {
             PodStatus {
                 phase: PodPhase::Running,
                 ready: false,
+                pod_ip: Some("10.244.0.2".into()),
                 ..Default::default()
             }
         );
         // A probe-less sibling does not make a failing container ready.
         let pod3 = multi_pod("q", NODE, vec![ctr("a", tcp()), ctr("b", None)]);
-        let mut rt = FakeRuntime::default();
+        let mut rt = fake();
         for c in &pod3.spec.containers {
-            rt.start(&ck("q", &c.name), c).unwrap();
+            rt.start(&ck("q", &c.name), c, false).unwrap();
         }
         let mut bad = script(false, &[]);
         let mut probes = ProbeTracker::new(cfg());
@@ -977,12 +1062,12 @@ mod tests {
         let well = multi_pod("well", NODE, vec![ctr("a", None)]);
         let other = multi_pod("other", "n2", vec![ctr("a", None)]);
         let pods = [sick, well, other];
-        let mut rt = FakeRuntime::default();
+        let mut rt = fake();
         let mut rs = RestartTracker::new(BACKOFF);
         let mut probes = ProbeTracker::new(c);
         let mut r = script(true, &[]);
         for p in &pods {
-            rt.start(&ck(&p.metadata.name, "a"), &p.spec.containers[0])
+            rt.start(&ck(&p.metadata.name, "a"), &p.spec.containers[0], false)
                 .unwrap();
         }
         rt.exit(&ck("sick", "a"), 1);
@@ -1000,6 +1085,7 @@ mod tests {
             PodStatus {
                 phase: PodPhase::Running,
                 ready: true,
+                pod_ip: Some("10.244.0.3".into()),
                 ..Default::default()
             }
         );
@@ -1010,10 +1096,10 @@ mod tests {
     #[test]
     fn spec_change_resets_probe_state_and_ignores_the_old_container() {
         let old = pod(tcp(), None);
-        let mut rt = FakeRuntime::default();
+        let mut rt = fake();
         let mut rs = RestartTracker::new(BACKOFF);
         let mut probes = ProbeTracker::new(cfg());
-        rt.start(&key(), &old.spec.containers[0]).unwrap();
+        rt.start(&key(), &old.spec.containers[0], false).unwrap();
         let mut ok = script(true, &[]);
         let out = probes.tick(
             NODE,
@@ -1042,7 +1128,7 @@ mod tests {
         assert!(probes.is_empty());
         // The new container is not ready until its own probe passes.
         rt.stop(&key()).unwrap();
-        rt.start(&key(), &new.spec.containers[0]).unwrap();
+        rt.start(&key(), &new.spec.containers[0], false).unwrap();
         let mut bad = script(false, &[]);
         let out = probes.tick(
             NODE,
@@ -1068,8 +1154,8 @@ mod tests {
     fn a_failed_pod_stays_failed_even_if_its_container_is_still_listed() {
         let mut p = pod(tcp(), tcp());
         p.status.phase = PodPhase::Failed;
-        let mut rt = FakeRuntime::default();
-        rt.start(&key(), &p.spec.containers[0]).unwrap();
+        let mut rt = fake();
+        rt.start(&key(), &p.spec.containers[0], false).unwrap();
         let mut rs = RestartTracker::new(BACKOFF);
         let mut probes = ProbeTracker::new(cfg());
         let mut r = script(true, &[]);
@@ -1100,6 +1186,7 @@ mod tests {
             PodStatus {
                 phase: PodPhase::Running,
                 ready: false,
+                pod_ip: Some("10.244.0.2".into()),
                 ..Default::default()
             }
         );
@@ -1110,10 +1197,10 @@ mod tests {
         let old = pod(tcp(), None);
         let mut new = old.clone();
         new.spec.containers[0].image = "img2".into();
-        let mut rt = FakeRuntime::default();
+        let mut rt = fake();
         let mut rs = RestartTracker::new(BACKOFF);
         let mut probes = ProbeTracker::new(cfg());
-        rt.start(&key(), &old.spec.containers[0]).unwrap();
+        rt.start(&key(), &old.spec.containers[0], false).unwrap();
         let mut ok = script(true, &[]);
         let out = probes.tick(
             NODE,
@@ -1128,7 +1215,7 @@ mod tests {
         // tracker never sees the old container under the new wanted spec. The
         // old probe is not due yet (period 100), but its state must be gone.
         rt.stop(&key()).unwrap();
-        rt.start(&key(), &new.spec.containers[0]).unwrap();
+        rt.start(&key(), &new.spec.containers[0], false).unwrap();
         let mut bad = script(false, &[]);
         let out = probes.tick(
             NODE,
@@ -1191,5 +1278,100 @@ mod tests {
             .probes
             .tick(NODE, &empty, &h.rt.list(), &mut h.restarts, &mut r, 200);
         assert!(out.status.is_empty() && h.probes.is_empty());
+    }
+
+    #[test]
+    fn probes_dial_the_pod_ip_and_status_reports_it() {
+        let pod = pod(tcp(), None);
+        let mut rt = fake();
+        rt.start(&key(), &pod.spec.containers[0], false).unwrap();
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let mut r = script(true, &[]);
+        let out = probes.tick(NODE, &[pod], &rt.list(), &mut rs, &mut r, 0);
+        assert_eq!(r.hosts, vec!["10.244.0.2".parse::<IpAddr>().unwrap()]);
+        assert_eq!(out.status["p"].pod_ip.as_deref(), Some("10.244.0.2"));
+        assert!(out.status["p"].ready);
+    }
+
+    #[test]
+    fn host_network_pods_are_probed_on_loopback_with_no_pod_ip() {
+        let mut pod = pod(tcp(), None);
+        pod.spec.host_network = true;
+        let mut rt = FakeRuntime::default(); // no slice needed at all
+        rt.start(&key(), &pod.spec.containers[0], true).unwrap();
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let mut r = script(true, &[]);
+        let out = probes.tick(NODE, &[pod], &rt.list(), &mut rs, &mut r, 0);
+        assert_eq!(r.hosts, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        assert_eq!(out.status["p"].pod_ip, None);
+        assert!(out.status["p"].ready);
+    }
+
+    #[test]
+    fn legacy_adopted_container_without_pod_ip_is_probed_on_loopback() {
+        // A container adopted from before Pod networking: not host_network,
+        // but the runtime reports no Pod IP for it.
+        let pod = pod(tcp(), None);
+        let running = vec![RunningContainer {
+            key: key(),
+            spec: pod.spec.containers[0].clone(),
+            state: ContainerState::Running,
+            pod_ip: None,
+            host_network: false,
+        }];
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let mut r = script(true, &[]);
+        let out = probes.tick(NODE, &[pod], &running, &mut rs, &mut r, 0);
+        assert_eq!(r.hosts, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        assert_eq!(out.status["p"].pod_ip, None);
+        assert!(out.status["p"].ready);
+    }
+
+    #[test]
+    fn failed_status_clears_the_pod_ip() {
+        let c = ProbeConfig {
+            max_restarts: 0,
+            ..cfg()
+        };
+        let mut h = H::new(pod(tcp(), None), c);
+        let mut r = script(true, &[]);
+        h.tick(0, &mut r); // start
+        h.tick(100, &mut r); // running + ready, with a Pod IP
+        assert_eq!(h.pod.status.pod_ip.as_deref(), Some("10.244.0.2"));
+        h.rt.exit(&key(), 1);
+        h.tick(200, &mut r); // budget spent: Failed, address released
+        assert_eq!(h.pod.status.phase, PodPhase::Failed);
+        assert_eq!(h.pod.status.pod_ip, None);
+    }
+
+    #[test]
+    fn host_network_flip_drops_probe_state() {
+        let mut pod = pod(tcp(), None);
+        let mut rt = fake();
+        rt.start(&key(), &pod.spec.containers[0], false).unwrap();
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let mut r = script(true, &[]);
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &mut r,
+            0,
+        );
+        assert!(out.status["p"].ready);
+        assert_eq!(probes.len(), 1);
+        // Flip the mode: the old-mode container no longer counts as live,
+        // its probe state is dropped and nothing is probed.
+        pod.spec.host_network = true;
+        let out = probes.tick(NODE, &[pod], &rt.list(), &mut rs, &mut r, 1_000);
+        assert_eq!(r.runs, 1);
+        assert!(probes.is_empty());
+        assert!(!out.status["p"].ready);
+        assert_eq!(out.status["p"].pod_ip, None);
     }
 }
