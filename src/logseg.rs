@@ -767,7 +767,7 @@ mod tests {
             image: "img".into(),
             ..Default::default()
         };
-        rt.start(&k, &spec).unwrap();
+        rt.start(&k, &spec, true).unwrap();
         let mut logs = PodLogs::new(&root, BIG);
         assert!(logs.pump(&mut rt).is_empty());
         rt.emit(&k, b"hello\n");
@@ -812,7 +812,7 @@ mod tests {
             image: "img".into(),
             ..Default::default()
         };
-        rt.start(&k, &spec).unwrap();
+        rt.start(&k, &spec, true).unwrap();
         k
     }
 

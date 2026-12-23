@@ -8,7 +8,7 @@
 //! Timing caveat: an exit is noticed when the agent next lists the runtime, so
 //! all times are tick-granular (the agent ticks every 200 ms).
 
-use crate::sync::{plan, wanted, ContainerKey, ContainerState, Op, RunningContainer};
+use crate::sync::{plan, wanted, ContainerKey, ContainerState, Op, RunningContainer, Wanted};
 use fleetr_api::types::{Container, Pod};
 use std::collections::BTreeMap;
 
@@ -36,9 +36,11 @@ impl Default for BackoffConfig {
 
 #[derive(Debug, Clone)]
 struct Entry {
-    /// The spec the container was started from. A different wanted spec means
-    /// a spec change: the entry is dropped, so the new start is not delayed.
+    /// The spec the container was started from. A different wanted spec (or
+    /// a flipped `host_network`) means a spec change: the entry is dropped,
+    /// so the new start is not delayed.
     spec: Container,
+    host_network: bool,
     /// When the current run was started (the time of the `Start` plan).
     started_at: u64,
     /// Consecutive short runs so far; the next delay is `base << streak`.
@@ -54,9 +56,10 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(spec: &Container, now_ms: u64) -> Self {
+    fn new(want: &Wanted, now_ms: u64) -> Self {
         Entry {
-            spec: spec.clone(),
+            spec: want.container.clone(),
+            host_network: want.host_network,
             started_at: now_ms,
             streak: 0,
             restarts: 0,
@@ -121,29 +124,33 @@ impl RestartTracker {
 
     fn observe(
         &mut self,
-        want: &BTreeMap<ContainerKey, &Container>,
+        want: &BTreeMap<ContainerKey, Wanted>,
         running: &[RunningContainer],
         now_ms: u64,
     ) {
-        // Prune keys that are gone and entries whose spec changed.
-        self.entries
-            .retain(|k, e| want.get(k).is_some_and(|c| e.spec == **c));
+        // Prune keys that are gone and entries whose spec (or network mode)
+        // changed.
+        self.entries.retain(|k, e| {
+            want.get(k)
+                .is_some_and(|w| e.spec == w.container && e.host_network == w.host_network)
+        });
 
-        for (key, spec) in want {
+        for (key, w) in want {
+            let same = |r: &RunningContainer| {
+                &r.key == key && r.spec == w.container && r.host_network == w.host_network
+            };
             let live = running
                 .iter()
-                .any(|r| &r.key == key && r.state == ContainerState::Running && r.spec == **spec);
-            let exited = running.iter().any(|r| {
-                &r.key == key
-                    && matches!(r.state, ContainerState::Exited { .. })
-                    && r.spec == **spec
-            });
+                .any(|r| same(r) && r.state == ContainerState::Running);
+            let exited = running
+                .iter()
+                .any(|r| same(r) && matches!(r.state, ContainerState::Exited { .. }));
             if live {
                 self.entries
                     .entry(key.clone())
-                    .or_insert_with(|| Entry::new(spec, now_ms));
+                    .or_insert_with(|| Entry::new(w, now_ms));
             } else if exited {
-                self.note_exit(key, spec, now_ms);
+                self.note_exit(key, w, now_ms);
             }
         }
     }
@@ -151,7 +158,7 @@ impl RestartTracker {
     /// Account one exit of `key`: start (or extend the schedule of) its delay
     /// and mark a restart as pending. Idempotent until the next `Start`: an exit
     /// already accounted for is ignored.
-    fn note_exit(&mut self, key: &ContainerKey, spec: &Container, now_ms: u64) {
+    fn note_exit(&mut self, key: &ContainerKey, want: &Wanted, now_ms: u64) {
         let (started_at, streak) = match self.entries.get(key) {
             Some(e) if e.backoff_until.is_none() => (e.started_at, e.streak),
             Some(_) => return,   // exit already accounted for
@@ -163,7 +170,7 @@ impl RestartTracker {
         let e = self
             .entries
             .entry(key.clone())
-            .or_insert_with(|| Entry::new(spec, started_at));
+            .or_insert_with(|| Entry::new(want, started_at));
         e.streak = streak.saturating_add(1);
         e.restart_pending = true;
         e.backoff_until = Some(now_ms.saturating_add(delay));
@@ -174,15 +181,15 @@ impl RestartTracker {
     /// same exponential delay and counts one restart. The caller still has to
     /// stop the container. Calling it again before that `Start` is planned
     /// changes nothing, so a retried `Stop` is not counted twice.
-    pub fn request_restart(&mut self, key: &ContainerKey, spec: &Container, now_ms: u64) {
-        self.note_exit(key, spec, now_ms);
+    pub fn request_restart(&mut self, key: &ContainerKey, want: &Wanted, now_ms: u64) {
+        self.note_exit(key, want, now_ms);
     }
 
-    fn record_start(&mut self, key: &ContainerKey, spec: &Container, now_ms: u64) {
+    fn record_start(&mut self, key: &ContainerKey, want: &Wanted, now_ms: u64) {
         let e = self
             .entries
             .entry(key.clone())
-            .or_insert_with(|| Entry::new(spec, now_ms));
+            .or_insert_with(|| Entry::new(want, now_ms));
         if e.restart_pending {
             e.restarts = e.restarts.saturating_add(1);
             e.restart_pending = false;
@@ -201,23 +208,29 @@ impl RestartTracker {
 /// have no tracker entry and are never delayed. A `Start` that is emitted
 /// clears the key's delay and stamps its start time; if that `Start` fails
 /// the next pass emits it again without counting a second restart.
+///
+/// `network_ready` is passed to [`plan`]: a start withheld because the
+/// slice is not ready is not recorded, so it neither counts a restart nor
+/// stamps a start time, and it is emitted as soon as the slice is ready
+/// (subject to any backoff already running).
 pub fn plan_with_backoff(
     node: &str,
     pods: &[Pod],
     running: &[RunningContainer],
     tracker: &mut RestartTracker,
     now_ms: u64,
+    network_ready: bool,
 ) -> Vec<Op> {
     let want = wanted(node, pods);
     tracker.observe(&want, running, now_ms);
-    let mut ops = plan(node, pods, running);
+    let mut ops = plan(node, pods, running, network_ready);
     ops.retain(|op| match op {
         Op::Stop(_) => true,
-        Op::Start { key, spec } => {
+        Op::Start { key, .. } => {
             if tracker.backoff_until(key).is_some_and(|t| now_ms < t) {
                 return false;
             }
-            tracker.record_start(key, spec, now_ms);
+            tracker.record_start(key, &want[key], now_ms);
             true
         }
     });
@@ -227,10 +240,18 @@ pub fn plan_with_backoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::PodNetwork;
     use crate::sync::{apply, fake::FakeRuntime, ContainerRuntime};
     use fleetr_api::types::{ObjectMeta, PodSpec, PodStatus};
 
     const NODE: &str = "n1";
+
+    fn fake() -> FakeRuntime {
+        let mut rt = FakeRuntime::default();
+        rt.ensure_network(Some(&PodNetwork::parse("10.244.0.0/24", 1500).unwrap()))
+            .unwrap();
+        rt
+    }
     const CFG: BackoffConfig = BackoffConfig {
         base_ms: 1_000,
         cap_ms: 8_000,
@@ -276,14 +297,21 @@ mod tests {
     impl Harness {
         fn new(pods: Vec<Pod>) -> Self {
             Harness {
-                rt: FakeRuntime::default(),
+                rt: fake(),
                 tracker: RestartTracker::new(CFG),
                 pods,
             }
         }
 
         fn tick(&mut self, now: u64) -> Vec<Op> {
-            let ops = plan_with_backoff(NODE, &self.pods, &self.rt.list(), &mut self.tracker, now);
+            let ops = plan_with_backoff(
+                NODE,
+                &self.pods,
+                &self.rt.list(),
+                &mut self.tracker,
+                now,
+                true,
+            );
             assert_eq!(apply(&mut self.rt, ops.clone()), vec![]);
             ops
         }
@@ -419,18 +447,20 @@ mod tests {
             key: k.clone(),
             spec: c("a", "img"),
             state: ContainerState::Exited { code: 1 },
+            pod_ip: None,
+            host_network: false,
         }];
-        plan_with_backoff(NODE, &pods, &exited, &mut tracker, 0);
+        plan_with_backoff(NODE, &pods, &exited, &mut tracker, 0, true);
         // Backoff over; the Start is emitted but "fails" (runtime still empty).
         for now in [1_000, 1_200, 1_400] {
-            let ops = plan_with_backoff(NODE, &pods, &[], &mut tracker, now);
+            let ops = plan_with_backoff(NODE, &pods, &[], &mut tracker, now, true);
             assert!(is_start(&ops), "t={now}");
         }
         let live = vec![RunningContainer {
             state: ContainerState::Running,
             ..exited[0].clone()
         }];
-        plan_with_backoff(NODE, &pods, &live, &mut tracker, 1_600);
+        plan_with_backoff(NODE, &pods, &live, &mut tracker, 1_600, true);
         assert_eq!(tracker.restart_count(&k), 1);
     }
 
@@ -494,12 +524,14 @@ mod tests {
             key: k.clone(),
             spec: c("a", "img"),
             state: ContainerState::Exited { code: 2 },
+            pod_ip: None,
+            host_network: false,
         }];
         // Seen again while still in backoff (Stop failed earlier): Stop is
         // re-planned, the delay is not extended.
-        let ops = plan_with_backoff(NODE, &pods, &exited, &mut tracker, 0);
+        let ops = plan_with_backoff(NODE, &pods, &exited, &mut tracker, 0, true);
         assert_eq!(ops, vec![Op::Stop(k.clone())]);
-        let ops = plan_with_backoff(NODE, &pods, &exited, &mut tracker, 500);
+        let ops = plan_with_backoff(NODE, &pods, &exited, &mut tracker, 500, true);
         assert_eq!(ops, vec![Op::Stop(k.clone())]);
         assert_eq!(tracker.backoff_until(&k), Some(1_000));
     }
@@ -510,7 +542,7 @@ mod tests {
     #[test]
     fn converges_once_delays_elapsed() {
         let pods = vec![pod("p", vec![c("a", "img"), c("b", "img")])];
-        let mut rt = FakeRuntime::default();
+        let mut rt = fake();
         let mut tracker = RestartTracker::new(CFG);
         let mut now = 0;
         for round in 0..50u64 {
@@ -523,12 +555,58 @@ mod tests {
             // Pass 1 observes exits and cleans them up; pass 2, far beyond the
             // cap and stable windows, starts what is missing.
             for _ in 0..2 {
-                let ops = plan_with_backoff(NODE, &pods, &rt.list(), &mut tracker, now);
+                let ops = plan_with_backoff(NODE, &pods, &rt.list(), &mut tracker, now, true);
                 assert_eq!(apply(&mut rt, ops), vec![]);
                 now += 1_000_000;
             }
             assert_eq!(rt.list().len(), 2, "round {round}");
             assert!(rt.list().iter().all(|r| r.state == ContainerState::Running));
         }
+    }
+
+    #[test]
+    fn network_withheld_start_is_not_recorded() {
+        let k = key("p", "a");
+        let pods = vec![pod("p", vec![c("a", "img")])];
+        let mut rt = fake();
+        let mut tracker = RestartTracker::new(CFG);
+        // First start withheld while the slice is down: no entry, no count.
+        let ops = plan_with_backoff(NODE, &pods, &rt.list(), &mut tracker, 0, false);
+        assert!(ops.is_empty(), "{ops:?}");
+        assert!(tracker.is_empty());
+        let ops = plan_with_backoff(NODE, &pods, &rt.list(), &mut tracker, 10, true);
+        assert!(is_start(&ops));
+        assert_eq!(apply(&mut rt, ops), vec![]);
+        // Crash, wait out the backoff, but the slice drops again: the
+        // restart start is withheld and must not count as the restart.
+        rt.exit(&k, 1);
+        let ops = plan_with_backoff(NODE, &pods, &rt.list(), &mut tracker, 20, true);
+        assert_eq!(ops, vec![Op::Stop(k.clone())]);
+        assert_eq!(apply(&mut rt, ops), vec![]);
+        let until = tracker.backoff_until(&k).unwrap();
+        let ops = plan_with_backoff(NODE, &pods, &rt.list(), &mut tracker, until, false);
+        assert!(ops.is_empty(), "{ops:?}");
+        assert_eq!(tracker.restart_count(&k), 0);
+        assert_eq!(tracker.backoff_until(&k), Some(until));
+        // Slice back: the restart is emitted and counted exactly once.
+        let ops = plan_with_backoff(NODE, &pods, &rt.list(), &mut tracker, until + 1, true);
+        assert!(is_start(&ops));
+        assert_eq!(tracker.restart_count(&k), 1);
+    }
+
+    #[test]
+    fn host_network_flip_during_backoff_starts_immediately() {
+        let k = key("p", "a");
+        let mut h = Harness::new(vec![pod("p", vec![c("a", "img")])]);
+        h.tick(0);
+        h.rt.exit(&k, 1);
+        h.tick(10);
+        assert!(h.tracker.backoff_until(&k).is_some());
+        // Flipping the network mode is a spec change: no inherited delay.
+        h.pods[0].spec.host_network = true;
+        assert!(is_start(&h.tick(20)));
+        assert_eq!(h.tracker.restart_count(&k), 0);
+        assert_eq!(h.tracker.backoff_until(&k), None);
+        assert_eq!(h.rt.list()[0].pod_ip, None);
     }
 }

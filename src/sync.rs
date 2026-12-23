@@ -5,8 +5,10 @@
 //! on every tick with fresh observations, and a dropped or failed [`Op`] is
 //! simply planned again next time.
 
+use crate::net::PodNetwork;
 use fleetr_api::types::{Container, Pod, PodPhase};
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 
 /// Identifies one container on this Node: the Pod name plus the container
 /// name inside the Pod.
@@ -26,11 +28,25 @@ pub enum ContainerState {
 }
 
 /// A container as the runtime reports it, with the spec it was started from.
+/// `pod_ip` is the Pod's address in the Node slice, shared by every
+/// container of the Pod; it is `None` for `host_network` Pods and for
+/// containers adopted from before Pod networking existed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningContainer {
     pub key: ContainerKey,
     pub spec: Container,
     pub state: ContainerState,
+    pub pod_ip: Option<Ipv4Addr>,
+    pub host_network: bool,
+}
+
+/// One wanted container: its spec plus the Pod's network mode. The mode is
+/// part of the wanted state, so flipping `host_network` restarts the
+/// container even when the container spec itself is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+    pub container: Container,
+    pub host_network: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +56,7 @@ pub enum Op {
     Start {
         key: ContainerKey,
         spec: Container,
+        host_network: bool,
     },
 }
 
@@ -54,8 +71,21 @@ pub enum RuntimeError {
 /// `fleetr-runtime`; [`fake::FakeRuntime`] is for tests.
 pub trait ContainerRuntime {
     /// Start a container. Fails with `AlreadyExists` if the key is present,
-    /// even when that container has exited.
-    fn start(&mut self, key: &ContainerKey, spec: &Container) -> Result<(), RuntimeError>;
+    /// even when that container has exited. A non-`host_network` start
+    /// needs the slice from [`ContainerRuntime::ensure_network`] first and
+    /// fails visibly without one.
+    fn start(
+        &mut self,
+        key: &ContainerKey,
+        spec: &Container,
+        host_network: bool,
+    ) -> Result<(), RuntimeError>;
+    /// Make the Node's Pod slice (bridge, gateway, MTU) ready, or clear it
+    /// with `None`. Called before planning starts; the default is for
+    /// runtimes with no Pod networking of their own.
+    fn ensure_network(&mut self, _network: Option<&PodNetwork>) -> Result<(), RuntimeError> {
+        Ok(())
+    }
     /// Stop the container if running and remove it.
     fn stop(&mut self, key: &ContainerKey) -> Result<(), RuntimeError>;
     fn list(&self) -> Vec<RunningContainer>;
@@ -66,7 +96,7 @@ pub trait ContainerRuntime {
 
 /// The containers this Node should run: those of Pods bound to `node` that
 /// are Pending or Running, keyed by [`ContainerKey`].
-pub(crate) fn wanted<'a>(node: &str, pods: &'a [Pod]) -> BTreeMap<ContainerKey, &'a Container> {
+pub(crate) fn wanted(node: &str, pods: &[Pod]) -> BTreeMap<ContainerKey, Wanted> {
     pods.iter()
         .filter(|p| p.spec.node_name.as_deref() == Some(node))
         .filter(|p| matches!(p.status.phase, PodPhase::Pending | PodPhase::Running))
@@ -76,7 +106,13 @@ pub(crate) fn wanted<'a>(node: &str, pods: &'a [Pod]) -> BTreeMap<ContainerKey, 
                     pod: p.metadata.name.clone(),
                     container: c.name.clone(),
                 };
-                (key, c)
+                (
+                    key,
+                    Wanted {
+                        container: c.clone(),
+                        host_network: p.spec.host_network,
+                    },
+                )
             })
         })
         .collect()
@@ -97,15 +133,29 @@ pub(crate) fn wanted<'a>(node: &str, pods: &'a [Pod]) -> BTreeMap<ContainerKey, 
 /// this pass (the kept entry suppresses the start); it converges on the next
 /// tick, when the runtime no longer lists the key.
 ///
+/// `network_ready` says the Node slice/bridge is up (see
+/// [`ContainerRuntime::ensure_network`]). While it is not, starts of
+/// non-`host_network` containers are withheld — they would have no Pod IP —
+/// but stops are still emitted and `host_network` starts (which need no
+/// slice) go ahead.
+///
 /// Output is deterministic: all stops first (frees resources and keys), then
 /// all starts, each group sorted by key.
 // shortcut: restart policy is always "Always" and any spec change (probes
 // included) restarts; revisit when PodSpec grows a restartPolicy field.
-pub fn plan(node: &str, pods: &[Pod], running: &[RunningContainer]) -> Vec<Op> {
+pub fn plan(
+    node: &str,
+    pods: &[Pod],
+    running: &[RunningContainer],
+    network_ready: bool,
+) -> Vec<Op> {
     let want = wanted(node, pods);
 
     let keep = |r: &RunningContainer| {
-        r.state == ContainerState::Running && want.get(&r.key).is_some_and(|c| r.spec == **c)
+        r.state == ContainerState::Running
+            && want
+                .get(&r.key)
+                .is_some_and(|w| r.spec == w.container && r.host_network == w.host_network)
     };
 
     let mut stops: Vec<&RunningContainer> = running.iter().filter(|r| !keep(r)).collect();
@@ -113,11 +163,15 @@ pub fn plan(node: &str, pods: &[Pod], running: &[RunningContainer]) -> Vec<Op> {
     stops.dedup_by(|a, b| a.key == b.key);
 
     let mut ops: Vec<Op> = stops.into_iter().map(|r| Op::Stop(r.key.clone())).collect();
-    for (key, spec) in &want {
+    for (key, w) in &want {
+        if !network_ready && !w.host_network {
+            continue; // no slice yet: this start would get no Pod IP
+        }
         if !running.iter().any(|r| &r.key == key && keep(r)) {
             ops.push(Op::Start {
                 key: key.clone(),
-                spec: (*spec).clone(),
+                spec: w.container.clone(),
+                host_network: w.host_network,
             });
         }
     }
@@ -144,7 +198,11 @@ pub fn apply(rt: &mut impl ContainerRuntime, ops: Vec<Op>) -> Vec<(Op, RuntimeEr
     for op in ops {
         let res = match &op {
             Op::Stop(key) => rt.stop(key),
-            Op::Start { key, spec } => rt.start(key, spec),
+            Op::Start {
+                key,
+                spec,
+                host_network,
+            } => rt.start(key, spec, *host_network),
         };
         if let Err(e) = res {
             failed.push((op, e));
@@ -162,6 +220,7 @@ pub mod fake {
     pub struct FakeRuntime {
         containers: BTreeMap<ContainerKey, RunningContainer>,
         logs: BTreeMap<ContainerKey, Vec<u8>>,
+        network: Option<PodNetwork>,
     }
 
     impl FakeRuntime {
@@ -178,17 +237,72 @@ pub mod fake {
         }
     }
 
+    impl FakeRuntime {
+        /// The Pod IP for a new non-`host_network` container: a sibling
+        /// container of the same Pod shares its address; otherwise the
+        /// lowest free address in the slice. Nothing is retained beyond
+        /// the container entries, so stopping the Pod's last container
+        /// frees the address.
+        fn allocate(&self, key: &ContainerKey) -> Result<Ipv4Addr, RuntimeError> {
+            let network = self.network.ok_or_else(|| {
+                RuntimeError::Other(
+                    "pod network slice/bridge not ready: no slice from ensure_network".into(),
+                )
+            })?;
+            if let Some(ip) = self
+                .containers
+                .values()
+                .filter(|c| c.key.pod == key.pod)
+                .find_map(|c| c.pod_ip)
+            {
+                return Ok(ip);
+            }
+            let used: Vec<Ipv4Addr> = self
+                .containers
+                .values()
+                .filter(|c| c.key.pod != key.pod)
+                .filter_map(|c| c.pod_ip)
+                .collect();
+            (u32::from(network.slice)..=u32::from(network.broadcast()))
+                .map(Ipv4Addr::from)
+                .find(|ip| !network.is_reserved(*ip) && !used.contains(ip))
+                .ok_or_else(|| {
+                    RuntimeError::Other(format!(
+                        "no free Pod IP in slice {}/{}: slice exhausted",
+                        network.slice, network.prefix_len
+                    ))
+                })
+        }
+    }
+
     impl ContainerRuntime for FakeRuntime {
-        fn start(&mut self, key: &ContainerKey, spec: &Container) -> Result<(), RuntimeError> {
+        fn ensure_network(&mut self, network: Option<&PodNetwork>) -> Result<(), RuntimeError> {
+            self.network = network.copied();
+            Ok(())
+        }
+
+        fn start(
+            &mut self,
+            key: &ContainerKey,
+            spec: &Container,
+            host_network: bool,
+        ) -> Result<(), RuntimeError> {
             if self.containers.contains_key(key) {
                 return Err(RuntimeError::AlreadyExists(key.clone()));
             }
+            let pod_ip = if host_network {
+                None
+            } else {
+                Some(self.allocate(key)?)
+            };
             self.containers.insert(
                 key.clone(),
                 RunningContainer {
                     key: key.clone(),
                     spec: (*spec).clone(),
                     state: ContainerState::Running,
+                    pod_ip,
+                    host_network,
                 },
             );
             let line = format!("started {}\n", spec.image);
@@ -227,6 +341,15 @@ mod tests {
 
     const NODE: &str = "n1";
 
+    /// A fake runtime with the Node slice already ensured, as the agent
+    /// leaves it before planning starts.
+    fn fake() -> FakeRuntime {
+        let mut rt = FakeRuntime::default();
+        rt.ensure_network(Some(&PodNetwork::parse("10.244.0.0/24", 1500).unwrap()))
+            .unwrap();
+        rt
+    }
+
     fn c(name: &str, image: &str) -> Container {
         Container {
             name: name.into(),
@@ -260,9 +383,9 @@ mod tests {
     /// Plan + apply once, assert no failures, and assert the result is a
     /// fixed point (a second plan is empty).
     fn sync(rt: &mut FakeRuntime, pods: &[Pod]) -> Vec<Op> {
-        let ops = plan(NODE, pods, &rt.list());
+        let ops = plan(NODE, pods, &rt.list(), true);
         assert_eq!(apply(rt, ops.clone()), vec![]);
-        assert_eq!(plan(NODE, pods, &rt.list()), vec![]);
+        assert_eq!(plan(NODE, pods, &rt.list(), true), vec![]);
         ops
     }
 
@@ -271,6 +394,8 @@ mod tests {
             key: k,
             spec,
             state,
+            pod_ip: None,
+            host_network: false,
         }
     }
 
@@ -280,7 +405,7 @@ mod tests {
             pod("p", Some(NODE), vec![c("a", "img"), c("b", "img")]),
             pod("q", Some(NODE), vec![c("x", "img")]),
         ];
-        let mut rt = FakeRuntime::default();
+        let mut rt = fake();
         sync(&mut rt, &pods);
         rt.exit(&key("q", "x"), 1); // exited but still registered
         let ops = plan_fenced(&rt.list());
@@ -298,7 +423,7 @@ mod tests {
         // are still wanted.
         assert_eq!(plan_fenced(&rt.list()), vec![]);
         // Unfenced: the normal plan starts everything from scratch.
-        let starts = plan(NODE, &pods, &rt.list());
+        let starts = plan(NODE, &pods, &rt.list(), true);
         assert_eq!(starts.len(), 3);
         assert!(starts.iter().all(|o| matches!(o, Op::Start { .. })));
     }
@@ -324,12 +449,13 @@ mod tests {
             rc(k.clone(), c("a", "old"), ContainerState::Exited { code: 1 }),
         ];
         assert_eq!(
-            plan(NODE, &pods, &running),
+            plan(NODE, &pods, &running, true),
             vec![
                 Op::Stop(k.clone()),
                 Op::Start {
                     key: k.clone(),
-                    spec: c("a", "new")
+                    spec: c("a", "new"),
+                    host_network: false
                 }
             ]
         );
@@ -340,7 +466,7 @@ mod tests {
             rc(k.clone(), c("a", "new"), ContainerState::Running),
             rc(k.clone(), c("a", "new"), ContainerState::Exited { code: 1 }),
         ];
-        assert_eq!(plan(NODE, &pods, &running), vec![Op::Stop(k)]);
+        assert_eq!(plan(NODE, &pods, &running, true), vec![Op::Stop(k)]);
     }
 
     #[test]
@@ -356,7 +482,7 @@ mod tests {
             done,
             failed,
         ];
-        let mut rt = FakeRuntime::default();
+        let mut rt = fake();
         let ops = sync(&mut rt, &pods);
         let started: Vec<_> = ops
             .iter()
@@ -372,7 +498,7 @@ mod tests {
     #[test]
     fn exited_container_is_restarted() {
         let pods = vec![pod("p", Some(NODE), vec![c("a", "img")])];
-        let mut rt = FakeRuntime::default();
+        let mut rt = fake();
         sync(&mut rt, &pods);
         rt.exit(&key("p", "a"), 1);
         let ops = sync(&mut rt, &pods);
@@ -382,7 +508,8 @@ mod tests {
                 Op::Stop(key("p", "a")),
                 Op::Start {
                     key: key("p", "a"),
-                    spec: c("a", "img")
+                    spec: c("a", "img"),
+                    host_network: false
                 }
             ]
         );
@@ -392,7 +519,7 @@ mod tests {
     #[test]
     fn image_change_replaces_the_container() {
         let mut pods = vec![pod("p", Some(NODE), vec![c("a", "v1"), c("b", "v1")])];
-        let mut rt = FakeRuntime::default();
+        let mut rt = fake();
         sync(&mut rt, &pods);
         pods[0].spec.containers[0].image = "v2".into();
         let ops = sync(&mut rt, &pods);
@@ -402,7 +529,8 @@ mod tests {
                 Op::Stop(key("p", "a")),
                 Op::Start {
                     key: key("p", "a"),
-                    spec: c("a", "v2")
+                    spec: c("a", "v2"),
+                    host_network: false
                 }
             ]
         );
@@ -417,7 +545,7 @@ mod tests {
             pod("moved", Some(NODE), vec![c("a", "img")]),
             pod("p", Some(NODE), vec![c("a", "img"), c("dropped", "img")]),
         ];
-        let mut rt = FakeRuntime::default();
+        let mut rt = fake();
         sync(&mut rt, &pods);
         pods.remove(0); // Pod deleted.
         pods[0].spec.node_name = Some("n2".into()); // Rebound elsewhere.
@@ -437,14 +565,16 @@ mod tests {
     #[test]
     fn failed_ops_are_reported_and_replanned() {
         let pods = vec![pod("p", Some(NODE), vec![c("a", "img")])];
-        let mut rt = FakeRuntime::default();
+        let mut rt = fake();
         // Stale observation: the runtime is empty but we claim it runs v0.
         let stale = vec![RunningContainer {
             key: key("p", "a"),
             spec: c("a", "v0"),
             state: ContainerState::Running,
+            pod_ip: None,
+            host_network: false,
         }];
-        let failed = apply(&mut rt, plan(NODE, &pods, &stale));
+        let failed = apply(&mut rt, plan(NODE, &pods, &stale, true));
         assert_eq!(
             failed,
             vec![(
@@ -453,7 +583,7 @@ mod tests {
             )]
         );
         // The start still ran, so a fresh plan converges.
-        assert_eq!(plan(NODE, &pods, &rt.list()), vec![]);
+        assert_eq!(plan(NODE, &pods, &rt.list(), true), vec![]);
     }
 
     /// Random desired/running states always converge in one plan+apply, and
@@ -474,7 +604,7 @@ mod tests {
             PodPhase::Failed,
         ];
         for _ in 0..2000 {
-            let mut rt = FakeRuntime::default();
+            let mut rt = fake();
             for round in 0..4 {
                 let mut pods = Vec::new();
                 for p in 0..rnd(5) {
@@ -513,5 +643,136 @@ mod tests {
                 assert_eq!(have, want, "round {round}");
             }
         }
+    }
+
+    fn host_pod(name: &str, containers: Vec<Container>) -> Pod {
+        let mut p = pod(name, Some(NODE), containers);
+        p.spec.host_network = true;
+        p
+    }
+
+    #[test]
+    fn plan_withholds_non_host_starts_until_network_ready() {
+        let pods = vec![
+            pod("p", Some(NODE), vec![c("a", "img")]),
+            host_pod("h", vec![c("a", "img")]),
+        ];
+        // An orphaned container is still stopped while the slice is down,
+        // and the hostNetwork Pod still starts; only p's start is withheld.
+        let running = vec![rc(key("gone", "a"), c("a", "img"), ContainerState::Running)];
+        assert_eq!(
+            plan(NODE, &pods, &running, false),
+            vec![
+                Op::Stop(key("gone", "a")),
+                Op::Start {
+                    key: key("h", "a"),
+                    spec: c("a", "img"),
+                    host_network: true,
+                },
+            ]
+        );
+        // Once ready, both start.
+        assert_eq!(plan(NODE, &pods, &[], true).len(), 2);
+        // A kept non-host container is not stopped just because the slice
+        // later reports not-ready.
+        let mut rt = fake();
+        sync(&mut rt, &pods);
+        assert_eq!(plan(NODE, &pods, &rt.list(), false), vec![]);
+    }
+
+    #[test]
+    fn host_network_flip_forces_a_restart() {
+        let mut pods = vec![pod("p", Some(NODE), vec![c("a", "img")])];
+        let mut rt = fake();
+        sync(&mut rt, &pods);
+        assert_eq!(rt.list()[0].pod_ip, Some("10.244.0.2".parse().unwrap()));
+        // Same container spec, flipped network mode: stop + start, no IP.
+        pods[0].spec.host_network = true;
+        let ops = sync(&mut rt, &pods);
+        assert_eq!(
+            ops,
+            vec![
+                Op::Stop(key("p", "a")),
+                Op::Start {
+                    key: key("p", "a"),
+                    spec: c("a", "img"),
+                    host_network: true,
+                },
+            ]
+        );
+        assert_eq!(rt.list()[0].pod_ip, None);
+        assert!(rt.list()[0].host_network);
+        // And back: an IP is allocated again.
+        pods[0].spec.host_network = false;
+        sync(&mut rt, &pods);
+        assert_eq!(rt.list()[0].pod_ip, Some("10.244.0.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn fake_allocates_shares_and_frees_pod_ips() {
+        let mut rt = fake();
+        let start = |rt: &mut FakeRuntime, p: &str, cname: &str| {
+            rt.start(&key(p, cname), &c(cname, "img"), false).unwrap()
+        };
+        let ip_of = |rt: &FakeRuntime, p: &str, cname: &str| {
+            rt.list()
+                .into_iter()
+                .find(|r| r.key == key(p, cname))
+                .unwrap()
+                .pod_ip
+        };
+        start(&mut rt, "p", "a");
+        start(&mut rt, "p", "b"); // sibling shares the Pod IP
+        start(&mut rt, "q", "a");
+        // Lowest free first: .0 network and .1 gateway are reserved.
+        assert_eq!(ip_of(&rt, "p", "a"), Some("10.244.0.2".parse().unwrap()));
+        assert_eq!(ip_of(&rt, "p", "b"), Some("10.244.0.2".parse().unwrap()));
+        assert_eq!(ip_of(&rt, "q", "a"), Some("10.244.0.3".parse().unwrap()));
+        // Stopping one sibling keeps the address; stopping the last frees
+        // it for the next Pod.
+        rt.stop(&key("p", "a")).unwrap();
+        start(&mut rt, "r", "a");
+        assert_eq!(ip_of(&rt, "r", "a"), Some("10.244.0.4".parse().unwrap()));
+        rt.stop(&key("p", "b")).unwrap();
+        start(&mut rt, "s", "a");
+        assert_eq!(ip_of(&rt, "s", "a"), Some("10.244.0.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn fake_start_without_network_errors_but_host_network_does_not() {
+        let mut rt = FakeRuntime::default();
+        let err = rt.start(&key("p", "a"), &c("a", "img"), false).unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::Other(m) if m.contains("slice/bridge not ready")),
+            "{err:?}"
+        );
+        assert!(rt.list().is_empty());
+        // hostNetwork needs no slice and gets no IP.
+        rt.start(&key("h", "a"), &c("a", "img"), true).unwrap();
+        assert_eq!(rt.list()[0].pod_ip, None);
+        assert!(rt.list()[0].host_network);
+        // Clearing the slice makes non-host starts fail again.
+        rt.ensure_network(Some(&PodNetwork::parse("10.244.0.0/24", 1500).unwrap()))
+            .unwrap();
+        rt.start(&key("p", "a"), &c("a", "img"), false).unwrap();
+        rt.ensure_network(None).unwrap();
+        assert!(rt.start(&key("q", "a"), &c("a", "img"), false).is_err());
+    }
+
+    #[test]
+    fn fake_slice_exhaustion_names_the_slice() {
+        // /30: network, gateway, exactly one Pod address, broadcast.
+        let mut rt = FakeRuntime::default();
+        rt.ensure_network(Some(&PodNetwork::parse("10.244.0.0/30", 1500).unwrap()))
+            .unwrap();
+        rt.start(&key("p", "a"), &c("a", "img"), false).unwrap();
+        assert_eq!(rt.list()[0].pod_ip, Some("10.244.0.2".parse().unwrap()));
+        // A sibling still fits (shares), a second Pod does not.
+        rt.start(&key("p", "b"), &c("b", "img"), false).unwrap();
+        let err = rt.start(&key("q", "a"), &c("a", "img"), false).unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::Other(m) if m.contains("10.244.0.0/30")),
+            "{err:?}"
+        );
     }
 }
