@@ -7,7 +7,7 @@
 
 use crate::net::PodNetwork;
 use fleetr_api::types::{Container, Pod, PodPhase};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
 /// Identifies one container on this Node: the Pod name plus the container
@@ -85,6 +85,24 @@ pub trait ContainerRuntime {
     /// runtimes with no Pod networking of their own.
     fn ensure_network(&mut self, _network: Option<&PodNetwork>) -> Result<(), RuntimeError> {
         Ok(())
+    }
+    /// Make the Service cluster IPs held on this Node exactly
+    /// `cluster_ips` (as `/32` addresses on the Pod bridge, so the
+    /// agent's proxy can listen on them; docs/networking.md, Service
+    /// proxy). Called on every reconcile tick after
+    /// [`ContainerRuntime::ensure_network`]; stale addresses (deleted
+    /// Services) are removed and missing ones (re-)added, which is what
+    /// restores them after the bridge was recreated. Returns the
+    /// addresses that had to be added: a proxy listener bound to one of
+    /// them may predate the address vanishing, so the caller rebinds
+    /// those listeners. The default is for runtimes with no bridge of
+    /// their own: nothing is held, and binding a cluster IP then fails
+    /// visibly in the proxy unless the address is local some other way.
+    fn sync_service_addresses(
+        &mut self,
+        _cluster_ips: &BTreeSet<Ipv4Addr>,
+    ) -> Result<BTreeSet<Ipv4Addr>, RuntimeError> {
+        Ok(BTreeSet::new())
     }
     /// Stop the container if running and remove it.
     fn stop(&mut self, key: &ContainerKey) -> Result<(), RuntimeError>;
@@ -221,12 +239,18 @@ pub mod fake {
         containers: BTreeMap<ContainerKey, RunningContainer>,
         logs: BTreeMap<ContainerKey, Vec<u8>>,
         network: Option<PodNetwork>,
+        service_addresses: BTreeSet<Ipv4Addr>,
     }
 
     impl FakeRuntime {
         /// Simulate the container writing to stdout/stderr.
         pub fn emit(&mut self, key: &ContainerKey, bytes: &[u8]) {
             self.logs.entry(key.clone()).or_default().extend(bytes);
+        }
+
+        /// The cluster IPs the agent last synced onto this Node.
+        pub fn service_addresses(&self) -> &BTreeSet<Ipv4Addr> {
+            &self.service_addresses
         }
 
         /// Simulate the container's process exiting.
@@ -279,6 +303,21 @@ pub mod fake {
         fn ensure_network(&mut self, network: Option<&PodNetwork>) -> Result<(), RuntimeError> {
             self.network = network.copied();
             Ok(())
+        }
+
+        fn sync_service_addresses(
+            &mut self,
+            cluster_ips: &BTreeSet<Ipv4Addr>,
+        ) -> Result<BTreeSet<Ipv4Addr>, RuntimeError> {
+            // Like the real bridge sync: report only what was missing, so
+            // a steady-state tick reports nothing and a recreated bridge
+            // (simulated by clearing through an empty sync) reports all.
+            let added: BTreeSet<Ipv4Addr> = cluster_ips
+                .difference(&self.service_addresses)
+                .copied()
+                .collect();
+            self.service_addresses = cluster_ips.clone();
+            Ok(added)
         }
 
         fn start(
@@ -397,6 +436,35 @@ mod tests {
             pod_ip: None,
             host_network: false,
         }
+    }
+
+    #[test]
+    fn fake_sync_service_addresses_reports_only_newly_added() {
+        let mut rt = FakeRuntime::default();
+        let set = |ips: &[&str]| -> BTreeSet<Ipv4Addr> {
+            ips.iter().map(|ip| ip.parse().unwrap()).collect()
+        };
+        // First sync adds (the proxy binds); steady state reports
+        // nothing (no listener rebinds on every tick).
+        assert_eq!(
+            rt.sync_service_addresses(&set(&["10.96.0.1", "10.96.0.2"]))
+                .unwrap(),
+            set(&["10.96.0.1", "10.96.0.2"])
+        );
+        assert!(rt
+            .sync_service_addresses(&set(&["10.96.0.1", "10.96.0.2"]))
+            .unwrap()
+            .is_empty());
+        // A deleted Service's address is dropped, a new one reported.
+        assert_eq!(
+            rt.sync_service_addresses(&set(&["10.96.0.2", "10.96.0.3"]))
+                .unwrap(),
+            set(&["10.96.0.3"])
+        );
+        assert_eq!(rt.service_addresses(), &set(&["10.96.0.2", "10.96.0.3"]));
+        // Empty sync (all Services gone) holds nothing.
+        assert!(rt.sync_service_addresses(&set(&[])).unwrap().is_empty());
+        assert!(rt.service_addresses().is_empty());
     }
 
     #[test]
