@@ -104,6 +104,31 @@ pub trait ContainerRuntime {
     ) -> Result<BTreeSet<Ipv4Addr>, RuntimeError> {
         Ok(BTreeSet::new())
     }
+    /// Reconcile cross-Node Pod routes (docs/cross-node-networking.md,
+    /// fleetr-runtime#38): `desired` maps each peer Node's Pod slice
+    /// `(network, prefix_len)` to its host address (the next hop);
+    /// `pod_cidr` is the cluster Pod CIDR, bounding which stale routes
+    /// may be withdrawn. Returns warnings for routes that could not be
+    /// installed (off-link peer, operator conflict) for the caller to
+    /// log. Called on every tick once the bridge is ensured and the
+    /// lease is fresh; a fenced agent must not call it (its routes are
+    /// the last known good set). The default is for runtimes with no
+    /// host networking of their own.
+    fn sync_node_routes(
+        &mut self,
+        _desired: &BTreeMap<(Ipv4Addr, u8), Ipv4Addr>,
+        _pod_cidr: (Ipv4Addr, u8),
+        _keep: &BTreeSet<(Ipv4Addr, u8)>,
+    ) -> Result<Vec<String>, RuntimeError> {
+        Ok(Vec::new())
+    }
+    /// This host's IPv4 interface addresses, so the agent can verify a
+    /// `--node-address` is assigned here before registering it as the
+    /// next hop for its slice (fleetr#132). Default: none known, so
+    /// nothing is registered through such a runtime.
+    fn host_ipv4_addrs(&self) -> Result<Vec<(Ipv4Addr, u8)>, RuntimeError> {
+        Ok(Vec::new())
+    }
     /// Stop the container if running and remove it.
     fn stop(&mut self, key: &ContainerKey) -> Result<(), RuntimeError>;
     fn list(&self) -> Vec<RunningContainer>;
@@ -240,6 +265,7 @@ pub mod fake {
         logs: BTreeMap<ContainerKey, Vec<u8>>,
         network: Option<PodNetwork>,
         service_addresses: BTreeSet<Ipv4Addr>,
+        node_routes: BTreeMap<(Ipv4Addr, u8), Ipv4Addr>,
     }
 
     impl FakeRuntime {
@@ -251,6 +277,11 @@ pub mod fake {
         /// The cluster IPs the agent last synced onto this Node.
         pub fn service_addresses(&self) -> &BTreeSet<Ipv4Addr> {
             &self.service_addresses
+        }
+
+        /// The cross-Node routes the agent last synced onto this Node.
+        pub fn node_routes(&self) -> &BTreeMap<(Ipv4Addr, u8), Ipv4Addr> {
+            &self.node_routes
         }
 
         /// Simulate the container's process exiting.
@@ -318,6 +349,16 @@ pub mod fake {
                 .collect();
             self.service_addresses = cluster_ips.clone();
             Ok(added)
+        }
+
+        fn sync_node_routes(
+            &mut self,
+            desired: &BTreeMap<(Ipv4Addr, u8), Ipv4Addr>,
+            _pod_cidr: (Ipv4Addr, u8),
+            _keep: &BTreeSet<(Ipv4Addr, u8)>,
+        ) -> Result<Vec<String>, RuntimeError> {
+            self.node_routes = desired.clone();
+            Ok(Vec::new())
         }
 
         fn start(
