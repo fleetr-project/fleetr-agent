@@ -60,6 +60,17 @@ pub enum Op {
     },
 }
 
+/// Resource usage of one container (fleetr#146). Each field is `None`
+/// when unavailable: missing data is a gap, never a zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContainerStats {
+    /// Cumulative CPU time consumed, microseconds (counter; resets on
+    /// container restart).
+    pub cpu_usage_usec: Option<u64>,
+    /// Current memory usage in bytes (gauge).
+    pub memory_bytes: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
     NotFound(ContainerKey),
@@ -132,6 +143,13 @@ pub trait ContainerRuntime {
     /// Stop the container if running and remove it.
     fn stop(&mut self, key: &ContainerKey) -> Result<(), RuntimeError>;
     fn list(&self) -> Vec<RunningContainer>;
+    /// Current resource usage of one container (fleetr#146). The
+    /// default reports no data (`None`): runtimes without cgroup
+    /// accounting leave a gap in the metrics series instead of
+    /// inventing zeros.
+    fn stats(&self, _key: &ContainerKey) -> Option<ContainerStats> {
+        None
+    }
     /// Drain the container's stdout/stderr produced since the last call
     /// (empty if none). [`crate::logseg::PodLogs::pump`] stores it.
     fn take_output(&mut self, key: &ContainerKey) -> Result<Vec<u8>, RuntimeError>;

@@ -15,6 +15,6 @@ pub use probe::{
     NetProbeRunner, ProbeConfig, ProbeOutcome, ProbeResult, ProbeRunner, ProbeTracker,
 };
 pub use sync::{
-    apply, plan, plan_fenced, ContainerKey, ContainerRuntime, ContainerState, Op, RunningContainer,
-    RuntimeError, Wanted,
+    apply, plan, plan_fenced, ContainerKey, ContainerRuntime, ContainerState, ContainerStats, Op,
+    RunningContainer, RuntimeError, Wanted,
 };
