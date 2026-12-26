@@ -284,6 +284,7 @@ pub mod fake {
         network: Option<PodNetwork>,
         service_addresses: BTreeSet<Ipv4Addr>,
         node_routes: BTreeMap<(Ipv4Addr, u8), Ipv4Addr>,
+        stats: BTreeMap<ContainerKey, ContainerStats>,
     }
 
     impl FakeRuntime {
@@ -300,6 +301,12 @@ pub mod fake {
         /// The cross-Node routes the agent last synced onto this Node.
         pub fn node_routes(&self) -> &BTreeMap<(Ipv4Addr, u8), Ipv4Addr> {
             &self.node_routes
+        }
+
+        /// Script the usage `stats` reports for a container
+        /// (fleetr#146); unscripted containers report no data.
+        pub fn set_stats(&mut self, key: &ContainerKey, stats: ContainerStats) {
+            self.stats.insert(key.clone(), stats);
         }
 
         /// Simulate the container's process exiting.
@@ -420,6 +427,10 @@ pub mod fake {
 
         fn list(&self) -> Vec<RunningContainer> {
             self.containers.values().cloned().collect()
+        }
+
+        fn stats(&self, key: &ContainerKey) -> Option<ContainerStats> {
+            self.stats.get(key).copied()
         }
 
         fn take_output(&mut self, key: &ContainerKey) -> Result<Vec<u8>, RuntimeError> {
