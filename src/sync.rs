@@ -80,6 +80,11 @@ pub enum RuntimeError {
 
 /// What the agent needs from a container runtime. The real one lives in
 /// `fleetr-runtime`; [`fake::FakeRuntime`] is for tests.
+/// The NAT egress table last synced through
+/// [`ContainerRuntime::sync_nat_egress`]: (Pod CIDR, Service CIDR,
+/// NAT enabled), each CIDR as `(network, prefix_len)`.
+pub type NatEgress = ((Ipv4Addr, u8), (Ipv4Addr, u8), bool);
+
 pub trait ContainerRuntime {
     /// Start a container. Fails with `AlreadyExists` if the key is present,
     /// even when that container has exited. A non-`host_network` start
@@ -132,6 +137,23 @@ pub trait ContainerRuntime {
         _keep: &BTreeSet<(Ipv4Addr, u8)>,
     ) -> Result<Vec<String>, RuntimeError> {
         Ok(Vec::new())
+    }
+    /// Reconcile the NAT egress table (docs/cross-node-networking.md,
+    /// fleetr-runtime#39, fleetr#157): masquerade Pod traffic leaving
+    /// the cluster when `nat_enabled`, or scope the forward accept to
+    /// Pod-to-Pod and drop the rest when it is not. `pod_cidr` and
+    /// `service_cidr` are the cluster ranges, both excluded from
+    /// masquerade. Idempotent whole-table replace, called on every
+    /// tick once the bridge is ensured and the lease is fresh; a
+    /// fenced agent must not call it. The default is for runtimes
+    /// with no host networking of their own.
+    fn sync_nat_egress(
+        &mut self,
+        _pod_cidr: (Ipv4Addr, u8),
+        _service_cidr: (Ipv4Addr, u8),
+        _nat_enabled: bool,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
     }
     /// This host's IPv4 interface addresses, so the agent can verify a
     /// `--node-address` is assigned here before registering it as the
@@ -284,6 +306,9 @@ pub mod fake {
         network: Option<PodNetwork>,
         service_addresses: BTreeSet<Ipv4Addr>,
         node_routes: BTreeMap<(Ipv4Addr, u8), Ipv4Addr>,
+        nat_egress: Option<NatEgress>,
+        nat_egress_syncs: usize,
+        nat_egress_error: Option<String>,
         stats: BTreeMap<ContainerKey, ContainerStats>,
     }
 
@@ -301,6 +326,22 @@ pub mod fake {
         /// The cross-Node routes the agent last synced onto this Node.
         pub fn node_routes(&self) -> &BTreeMap<(Ipv4Addr, u8), Ipv4Addr> {
             &self.node_routes
+        }
+
+        /// The NAT egress table the agent last synced: (Pod CIDR,
+        /// Service CIDR, NAT enabled), if it ever synced one.
+        pub fn nat_egress(&self) -> Option<NatEgress> {
+            self.nat_egress
+        }
+
+        /// How many times the agent synced the NAT egress table.
+        pub fn nat_egress_syncs(&self) -> usize {
+            self.nat_egress_syncs
+        }
+
+        /// Script `sync_nat_egress` to fail with this message.
+        pub fn set_nat_egress_error(&mut self, error: Option<String>) {
+            self.nat_egress_error = error;
         }
 
         /// Script the usage `stats` reports for a container
@@ -384,6 +425,20 @@ pub mod fake {
         ) -> Result<Vec<String>, RuntimeError> {
             self.node_routes = desired.clone();
             Ok(Vec::new())
+        }
+
+        fn sync_nat_egress(
+            &mut self,
+            pod_cidr: (Ipv4Addr, u8),
+            service_cidr: (Ipv4Addr, u8),
+            nat_enabled: bool,
+        ) -> Result<(), RuntimeError> {
+            self.nat_egress_syncs += 1;
+            if let Some(error) = &self.nat_egress_error {
+                return Err(RuntimeError::Other(error.clone()));
+            }
+            self.nat_egress = Some((pod_cidr, service_cidr, nat_enabled));
+            Ok(())
         }
 
         fn start(
