@@ -1,6 +1,7 @@
 //! Node agent: pod sync loop, node lease renewal.
 
 pub mod backoff;
+pub mod conditions;
 pub mod lease;
 pub mod logseg;
 pub mod net;
@@ -8,6 +9,10 @@ pub mod probe;
 pub mod sync;
 
 pub use backoff::{plan_with_backoff, BackoffConfig, RestartTracker};
+pub use conditions::{
+    parse_meminfo, Condition, ConditionConfig, ConditionMonitor, HostSampler, MemorySample,
+    MemorySignal, NodeConditions, Observation, ProcHostSampler,
+};
 pub use lease::LeaseRenewer;
 pub use logseg::{Caps, LogError, PodLogs, SegmentWriter};
 pub use net::PodNetwork;
