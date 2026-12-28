@@ -55,7 +55,8 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConditionConfig {
     /// Memory counts as pressured when `used / total` reaches this
-    /// many permille (900 = 90% used). Clamped to at most 1000.
+    /// many permille (900 = 90% used). Clamped to at most 1000; `0`
+    /// counts every usage sample, even 0 bytes used, as pressure.
     pub memory_pressure_permille: u32,
     /// How long memory pressure must hold continuously before it
     /// latches. `0` latches on the first pressured sample.
@@ -232,6 +233,9 @@ pub struct ConditionMonitor {
     config: ConditionConfig,
     disk: State,
     memory: State,
+    /// Latest effective observation time; a backwards clock is
+    /// clamped to this so it can never move a window start earlier.
+    last_now_ms: u64,
 }
 
 impl ConditionMonitor {
@@ -241,6 +245,7 @@ impl ConditionMonitor {
             config,
             disk: State::Clear,
             memory: State::Clear,
+            last_now_ms: 0,
         }
     }
 
@@ -254,17 +259,21 @@ impl ConditionMonitor {
 
     /// Fold one observation in and return the latched conditions.
     /// A non-monotonic `now_ms` never panics and never advances a
-    /// window: elapsed time saturates at 0.
+    /// window: the effective observation time is clamped to the
+    /// latest time seen so far, so a backwards sample cannot move
+    /// a pending run's or healthy window's start earlier.
     pub fn observe(&mut self, obs: Observation) -> NodeConditions {
+        let now_ms = obs.now_ms.max(self.last_now_ms);
+        self.last_now_ms = now_ms;
         let (disk_signal, disk_since) = match obs.disk_error_at_ms {
-            Some(at_ms) => (Signal::Bad, at_ms.min(obs.now_ms)),
-            None => (Signal::Healthy, obs.now_ms),
+            Some(at_ms) => (Signal::Bad, at_ms.min(now_ms)),
+            None => (Signal::Healthy, now_ms),
         };
         // Disk errors latch immediately (latch window 0).
         self.disk = advance(
             self.disk,
             disk_signal,
-            obs.now_ms,
+            now_ms,
             disk_since,
             0,
             self.config.clear_window_ms,
@@ -290,8 +299,8 @@ impl ConditionMonitor {
         self.memory = advance(
             self.memory,
             memory_signal,
-            obs.now_ms,
-            obs.now_ms,
+            now_ms,
+            now_ms,
             self.config.memory_latch_ms,
             self.config.clear_window_ms,
         );
@@ -366,8 +375,9 @@ impl HostSampler for ProcHostSampler {
 
 /// Parse `/proc/meminfo` contents into a usage sample:
 /// `used = MemTotal - MemAvailable`. Returns `None` when either
-/// field is missing or unparsable, so a changed format degrades to
-/// "unknown" instead of a fabricated reading.
+/// field is missing or unparsable, or when `MemAvailable` exceeds
+/// `MemTotal` (inconsistent reading), so a changed format degrades
+/// to "unknown" instead of a fabricated reading.
 pub fn parse_meminfo(text: &str) -> Option<MemorySample> {
     let field_kib = |name: &str| -> Option<u64> {
         text.lines().find_map(|line| {
@@ -377,6 +387,9 @@ pub fn parse_meminfo(text: &str) -> Option<MemorySample> {
     };
     let total_kib = field_kib("MemTotal")?;
     let available_kib = field_kib("MemAvailable")?;
+    if available_kib > total_kib {
+        return None;
+    }
     let to_bytes = |kib: u64| u64::try_from(u128::from(kib) * 1024).unwrap_or(u64::MAX);
     Some(MemorySample {
         used_bytes: to_bytes(total_kib.saturating_sub(available_kib)),
@@ -562,6 +575,43 @@ mod tests {
     }
 
     #[test]
+    fn backwards_clock_does_not_advance_the_latch_window() {
+        let flag = |now_ms, on| Observation {
+            now_ms,
+            disk_error_at_ms: None,
+            memory: Some(MemorySignal::Pressure(on)),
+        };
+        let mut m = ConditionMonitor::new(config());
+        assert!(!m.observe(flag(100_000, true)).memory_pressure());
+        // A backwards sample must not move the pending run's start
+        // earlier: 31_000 is before pressure was first seen, so this
+        // must not latch (it latched with since_ms = 0 before the fix).
+        assert!(!m.observe(flag(0, true)).memory_pressure());
+        assert!(!m.observe(flag(31_000, true)).memory_pressure());
+        // Sustained pressure latches 30 s after the original start,
+        // and since_ms stays at that start.
+        let c = m.observe(flag(130_000, true));
+        assert!(c.memory_pressure());
+        assert_eq!(c.memory_pressure.unwrap().since_ms, 100_000);
+    }
+
+    #[test]
+    fn backwards_clock_does_not_advance_the_clearing_window() {
+        let mut m = ConditionMonitor::new(config());
+        m.observe(pressured(0));
+        assert!(m.observe(pressured(30_000)).memory_pressure());
+        // Healthy window starts at 31_000; a backwards healthy sample
+        // must not move its start earlier.
+        assert!(m.observe(healthy(31_000)).memory_pressure());
+        assert!(m.observe(healthy(0)).memory_pressure());
+        // 60 s after the backwards sample's timestamp is not enough:
+        // clearing needs the full window from 31_000.
+        assert!(m.observe(healthy(60_000)).memory_pressure());
+        assert!(m.observe(healthy(90_999)).memory_pressure());
+        assert!(!m.observe(healthy(91_000)).memory_pressure());
+    }
+
+    #[test]
     fn parse_meminfo_reads_total_and_available() {
         let text = "MemTotal:       16384000 kB\nMemFree:         1024000 kB\n\
                     MemAvailable:    8192000 kB\nBuffers:          512000 kB\n";
@@ -576,6 +626,12 @@ mod tests {
             None
         );
         assert_eq!(parse_meminfo("garbage\n"), None);
+        // MemAvailable above MemTotal is inconsistent: unknown, not
+        // a fabricated 0-bytes-used healthy reading.
+        assert_eq!(
+            parse_meminfo("MemTotal: 100 kB\nMemAvailable: 200 kB\n"),
+            None
+        );
     }
 
     #[test]
