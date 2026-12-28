@@ -10,8 +10,9 @@ pub mod sync;
 
 pub use backoff::{plan_with_backoff, BackoffConfig, RestartTracker};
 pub use conditions::{
-    parse_meminfo, Condition, ConditionConfig, ConditionMonitor, HostSampler, MemorySample,
-    MemorySignal, NodeConditions, Observation, ProcHostSampler,
+    parse_meminfo, Condition, ConditionConfig, ConditionMonitor, ConditionPublisher, HostSampler,
+    MemorySample, MemorySignal, NodeConditions, Observation, ProcHostSampler,
+    CONDITIONS_PUBLISH_INTERVAL_MS,
 };
 pub use lease::LeaseRenewer;
 pub use logseg::{Caps, LogError, PodLogs, SegmentWriter};
