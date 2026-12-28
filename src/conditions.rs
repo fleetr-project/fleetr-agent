@@ -821,6 +821,45 @@ mod tests {
     }
 
     #[test]
+    fn latched_change_publishes_inside_the_heartbeat_interval() {
+        // Zero latch/clear windows so both transitions land well
+        // inside the 1 s heartbeat: only the `conditions !=
+        // published` due check can publish them, so replacing it
+        // with `false` (heartbeat-only) fails this test.
+        let mut p = ConditionPublisher::new(
+            FakeSampler {
+                script: vec![
+                    (None, usage(500)),
+                    (None, usage(950)),
+                    (None, usage(950)),
+                    (None, usage(500)),
+                ]
+                .into(),
+            },
+            ConditionConfig {
+                memory_pressure_permille: 900,
+                memory_latch_ms: 0,
+                clear_window_ms: 0,
+            },
+        );
+        let report = p.tick(0).expect("first report due");
+        assert_eq!(report.memory_pressure_since_ms, None);
+        p.mark_published(&report);
+        // Latch at t=500, before the heartbeat due at t=1_000.
+        let report = p.tick(500).expect("latched change due inside heartbeat");
+        assert_eq!(report.reported_at_ms, 500);
+        assert_eq!(report.memory_pressure_since_ms, Some(500));
+        p.mark_published(&report);
+        // Unchanged inside the heartbeat: not due.
+        assert_eq!(p.tick(600), None);
+        // Clear at t=700, before the heartbeat due at t=1_500.
+        let report = p.tick(700).expect("cleared change due inside heartbeat");
+        assert_eq!(report.reported_at_ms, 700);
+        assert_eq!(report.memory_pressure_since_ms, None);
+        assert_eq!(report.disk_error_since_ms, None);
+    }
+
+    #[test]
     fn unmarked_report_stays_due_so_a_failed_write_is_retried() {
         let mut p = publisher(vec![(Some(4_500), usage(500)), (None, usage(500))]);
         let report = p.tick(5_000).expect("disk error due");
