@@ -21,33 +21,28 @@
 //!   sample breaks both the sustained-pressure run and the healthy
 //!   window, because neither can be proven across a data gap.
 //!
-//! # Reporting gap (fleetr-api)
+//! # Reporting (fleetr-agent#27)
 //!
-//! `fleetr_api::types::NodeStatus` has no field that can carry these
-//! conditions today, and it is `deny_unknown_fields`, so the agent
-//! cannot publish them without an API change. This module therefore
-//! stops at the agent-local [`NodeConditions`] type. The exact field
-//! needed in fleetr-api, following the `service_activity` pattern, is:
-//!
-//! ```text
-//! NodeStatus.conditions: Option<NodeConditionsReport>  // null when absent
-//! NodeConditionsReport {
-//!     reported_at_ms: u64,                    // freshness judged on this
-//!     disk_error_since_ms: Option<u64>,       // None = not latched
-//!     memory_pressure_since_ms: Option<u64>,  // None = not latched
-//! }
-//! ```
-//!
-//! Written by the Node's own agent on its tick; the controller maps
-//! `is_some()` onto `fleetr-ctrl`'s `NodeRiskInput::{disk_error,
-//! memory_pressure}` and treats a stale `reported_at_ms` as unknown,
-//! never as healthy.
+//! [`ConditionPublisher`] samples the host, feeds the monitor, and
+//! hands the caller a `fleetr_api::types::NodeConditionsReport` to
+//! write into `NodeStatus.conditions` when one is due: the first
+//! report, any latched-condition change, and otherwise one
+//! heartbeat per [`CONDITIONS_PUBLISH_INTERVAL_MS`]. The caller
+//! marks the report published only after the status write lands,
+//! so a failed write is retried on the next tick instead of being
+//! forgotten. The controller maps `is_some()` onto `fleetr-ctrl`'s
+//! `NodeRiskInput::{disk_error, memory_pressure}` and treats a
+//! stale `reported_at_ms` as unknown, never as healthy -- which is
+//! why a tick whose memory sample is absent and which has nothing
+//! latched publishes nothing: a fresh all-`None` report would
+//! claim a healthy memory nobody sampled.
 //!
 //! Hypothesis: the default thresholds in [`ConditionConfig`] are
 //! guesses. Verification is the fleetr-sim fault-injection sweep
 //! measuring the false-evacuation rate they produce; tune them from
 //! that, not from intuition.
 
+use fleetr_api::types::NodeConditionsReport;
 use std::path::PathBuf;
 
 /// Thresholds and windows for [`ConditionMonitor`]. All durations are
@@ -373,6 +368,124 @@ impl HostSampler for ProcHostSampler {
     }
 }
 
+/// How often the agent re-publishes an unchanged conditions
+/// report. The tick runs every 200 ms by default; rewriting the
+/// Node status five times a second per agent just to advance
+/// `reported_at_ms` would churn revisions and audit for nothing.
+/// 1 s matches the service-activity heartbeat, and a latched
+/// change publishes on the next tick regardless, so the
+/// controller's staleness bound only has to clear this interval
+/// plus a tick, not the latch windows.
+pub const CONDITIONS_PUBLISH_INTERVAL_MS: u64 = 1_000;
+
+/// Samples the host, feeds a [`ConditionMonitor`], and decides
+/// when a [`NodeConditionsReport`] is due for the Node status
+/// write (fleetr-agent#27). Sans-IO apart from the sampler: the
+/// caller supplies the clock and performs the write.
+///
+/// A report is due on the first tick, whenever the latched set
+/// changes against the last published report (a condition latching
+/// or clearing publishes on the next tick, not up to a heartbeat
+/// later), and otherwise once per
+/// [`CONDITIONS_PUBLISH_INTERVAL_MS`]. Call
+/// [`Self::mark_published`] only after the write lands; until
+/// then the same change stays due, so a failed status write is
+/// retried next tick and never kills the agent loop.
+///
+/// A tick whose memory sample is absent and which has nothing
+/// latched returns `None` even when a report would be due: the
+/// report would claim healthy memory nobody sampled, so the
+/// published report is left to go stale (unknown) instead. A
+/// latched condition still publishes on such a tick -- the latch
+/// is a fact the monitor holds, not a fresh health claim. The
+/// disk signal needs no such guard: it is error-event driven, so
+/// "no error noted" is the observation, not a missing sample.
+#[derive(Debug, Clone)]
+pub struct ConditionPublisher<S: HostSampler> {
+    sampler: S,
+    monitor: ConditionMonitor,
+    /// `(reported_at_ms, conditions)` of the last report the
+    /// caller confirmed written.
+    last_published: Option<(u64, NodeConditions)>,
+    /// Latest tick time; a backwards clock is clamped to this so
+    /// `reported_at_ms` never moves backwards.
+    last_now_ms: u64,
+}
+
+impl<S: HostSampler> ConditionPublisher<S> {
+    pub fn new(sampler: S, config: ConditionConfig) -> Self {
+        Self {
+            sampler,
+            monitor: ConditionMonitor::new(config),
+            last_published: None,
+            last_now_ms: 0,
+        }
+    }
+
+    /// The sampler, e.g. to note a disk error the caller hit
+    /// ([`ProcHostSampler::note_disk_error`]).
+    pub fn sampler_mut(&mut self) -> &mut S {
+        &mut self.sampler
+    }
+
+    /// The currently latched conditions, without sampling.
+    pub fn conditions(&self) -> NodeConditions {
+        self.monitor.conditions()
+    }
+
+    /// Sample the host at `now_ms`, fold the observation into the
+    /// monitor, and return the report to write into
+    /// `NodeStatus.conditions` if one is due (see the type docs).
+    pub fn tick(&mut self, now_ms: u64) -> Option<NodeConditionsReport> {
+        let now_ms = now_ms.max(self.last_now_ms);
+        self.last_now_ms = now_ms;
+        let obs = self.sampler.sample(now_ms);
+        // A zero-total usage sample is unknown to the monitor, so
+        // it does not count as sampled here either.
+        let memory_sampled = match obs.memory {
+            Some(MemorySignal::Pressure(_)) => true,
+            Some(MemorySignal::Usage(sample)) => sample.total_bytes > 0,
+            None => false,
+        };
+        let conditions = self.monitor.observe(obs);
+        if !memory_sampled && !conditions.disk_error() && !conditions.memory_pressure() {
+            // Nothing latched and memory unknown: publishing would
+            // fabricate a healthy report. Stay silent and let any
+            // earlier report go stale.
+            return None;
+        }
+        let due = match self.last_published {
+            None => true,
+            Some((published_at_ms, published)) => {
+                conditions != published
+                    || now_ms >= published_at_ms.saturating_add(CONDITIONS_PUBLISH_INTERVAL_MS)
+            }
+        };
+        due.then_some(NodeConditionsReport {
+            reported_at_ms: now_ms,
+            disk_error_since_ms: conditions.disk_error.map(|c| c.since_ms),
+            memory_pressure_since_ms: conditions.memory_pressure.map(|c| c.since_ms),
+        })
+    }
+
+    /// Record that `report` was written to the Node status. Only
+    /// call this after the write lands; a report that is never
+    /// marked stays due and is retried on the next tick.
+    pub fn mark_published(&mut self, report: &NodeConditionsReport) {
+        self.last_published = Some((
+            report.reported_at_ms,
+            NodeConditions {
+                disk_error: report
+                    .disk_error_since_ms
+                    .map(|since_ms| Condition { since_ms }),
+                memory_pressure: report
+                    .memory_pressure_since_ms
+                    .map(|since_ms| Condition { since_ms }),
+            },
+        ));
+    }
+}
+
 /// Parse `/proc/meminfo` contents into a usage sample:
 /// `used = MemTotal - MemAvailable`. Returns `None` when either
 /// field is missing or unparsable, or when `MemAvailable` exceeds
@@ -632,6 +745,119 @@ mod tests {
             parse_meminfo("MemTotal: 100 kB\nMemAvailable: 200 kB\n"),
             None
         );
+    }
+
+    /// Scripted sampler: each tick pops the next observation
+    /// shape; the clock comes from the publisher's tick.
+    #[derive(Debug, Default)]
+    struct FakeSampler {
+        script: std::collections::VecDeque<(Option<u64>, Option<MemorySignal>)>,
+    }
+
+    impl HostSampler for FakeSampler {
+        fn sample(&mut self, now_ms: u64) -> Observation {
+            let (disk_error_at_ms, memory) = self.script.pop_front().expect("script exhausted");
+            Observation {
+                now_ms,
+                disk_error_at_ms,
+                memory,
+            }
+        }
+    }
+
+    fn publisher(
+        script: Vec<(Option<u64>, Option<MemorySignal>)>,
+    ) -> ConditionPublisher<FakeSampler> {
+        ConditionPublisher::new(
+            FakeSampler {
+                script: script.into(),
+            },
+            config(),
+        )
+    }
+
+    fn usage(used: u64) -> Option<MemorySignal> {
+        Some(MemorySignal::Usage(MemorySample {
+            used_bytes: used,
+            total_bytes: 1000,
+        }))
+    }
+
+    #[test]
+    fn latched_condition_reaches_the_report_and_clears_after_the_healthy_window() {
+        // Pressured from 0 (latches at 30_000), healthy from
+        // 31_000 (clears at 91_000).
+        let mut p = publisher(vec![
+            (None, usage(950)),
+            (None, usage(950)),
+            (None, usage(500)),
+            (None, usage(500)),
+            (None, usage(500)),
+        ]);
+        // First tick publishes immediately, nothing latched yet.
+        let report = p.tick(0).expect("first report due");
+        assert_eq!(report.reported_at_ms, 0);
+        assert_eq!(report.memory_pressure_since_ms, None);
+        p.mark_published(&report);
+        // The latch publishes on the tick it happens, heartbeat or
+        // not, with since_ms at the start of the sustained run.
+        // Removing the publishing path fails here.
+        let report = p.tick(30_000).expect("latched change due");
+        assert_eq!(report.reported_at_ms, 30_000);
+        assert_eq!(report.memory_pressure_since_ms, Some(0));
+        assert_eq!(report.disk_error_since_ms, None);
+        p.mark_published(&report);
+        // Healthy but inside the clear window: still latched, and
+        // an unchanged tick inside the heartbeat is not due.
+        assert_eq!(p.tick(30_500), None);
+        // A heartbeat later the still-latched report republishes.
+        let report = p.tick(31_000).expect("heartbeat due");
+        assert_eq!(report.memory_pressure_since_ms, Some(0));
+        p.mark_published(&report);
+        // After the full healthy window the clear publishes at once.
+        let report = p.tick(91_000).expect("cleared change due");
+        assert_eq!(report.memory_pressure_since_ms, None);
+        assert_eq!(report.disk_error_since_ms, None);
+    }
+
+    #[test]
+    fn unmarked_report_stays_due_so_a_failed_write_is_retried() {
+        let mut p = publisher(vec![(Some(4_500), usage(500)), (None, usage(500))]);
+        let report = p.tick(5_000).expect("disk error due");
+        assert_eq!(report.disk_error_since_ms, Some(4_500));
+        // The write failed: never marked. The next tick, inside
+        // the heartbeat interval, must offer the report again
+        // instead of forgetting the latched disk error.
+        let retry = p.tick(5_200).expect("unmarked report retried");
+        assert_eq!(retry.disk_error_since_ms, Some(4_500));
+        assert_eq!(retry.reported_at_ms, 5_200);
+        p.mark_published(&retry);
+    }
+
+    #[test]
+    fn absent_memory_sampling_does_not_fabricate_a_healthy_report() {
+        let mut p = publisher(vec![
+            (None, None),
+            (None, usage(500)),
+            (None, None),
+            (None, None),
+            (Some(9_000), None),
+        ]);
+        // No memory sample and nothing latched: silence, not a
+        // fresh all-healthy report.
+        assert_eq!(p.tick(0), None);
+        // Once sampled healthy, the first report publishes.
+        let report = p.tick(1_000).expect("first sampled report due");
+        assert_eq!(report.memory_pressure_since_ms, None);
+        p.mark_published(&report);
+        // Sampling lost again: even past the heartbeat, no fresh
+        // healthy report is fabricated; the old one goes stale.
+        assert_eq!(p.tick(5_000), None);
+        assert_eq!(p.tick(60_000), None);
+        // But a disk error latching on an unsampled tick still
+        // publishes: the latch is a held fact, not a health claim.
+        let report = p.tick(61_000).expect("latched disk error due");
+        assert_eq!(report.disk_error_since_ms, Some(9_000));
     }
 
     #[test]
