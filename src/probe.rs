@@ -219,9 +219,6 @@ pub struct ProbeOutcome {
     pub status: BTreeMap<String, PodStatus>,
 }
 
-/// Probe state for all containers of a Node. In-memory only: after an agent
-/// restart every probe starts from scratch (a Pod is not ready until its
-/// probe passes again).
 /// One finished probe run, sent back from its worker thread.
 struct Completion {
     key: ContainerKey,
@@ -230,6 +227,9 @@ struct Completion {
     ok: bool,
 }
 
+/// Probe state for all containers of a Node. In-memory only: after an agent
+/// restart every probe starts from scratch (a Pod is not ready until its
+/// probe passes again).
 #[derive(Debug)]
 pub struct ProbeTracker {
     cfg: ProbeConfig,
@@ -1676,9 +1676,9 @@ mod tests {
         assert_eq!(out.status["p"].pod_ip, None);
     }
 
-    /// A runner whose first `block_first` calls wait until released (with a
-    /// timeout so a broken test cannot hang the suite), then succeed.
-    /// Later calls succeed at once. Counts started calls.
+    /// A runner whose first call waits until released (with a timeout so a
+    /// broken test cannot hang the suite), then succeeds. Later calls
+    /// succeed at once. Counts started calls.
     struct Gate {
         state: Arc<(std::sync::Mutex<GateInner>, std::sync::Condvar)>,
     }
@@ -1825,10 +1825,12 @@ mod tests {
         let out = probes.tick(NODE, &[], &rt.list(), &mut rs, &runner, 10);
         assert!(out.status.is_empty() && probes.is_empty());
         rt.start(&key(), &pod.spec.containers[0], false).unwrap();
-        gate.release();
-        wait_idle(&probes);
-        // The old incarnation's success must not make the new container
-        // ready; instead its own probe is dispatched at once (fresh state).
+        // Observe the recreate while the old probe is still running: the
+        // new incarnation gets fresh state (a new generation), but its own
+        // probe cannot dispatch yet because the old one is still in flight
+        // for the same key. This ordering is what exercises the generation
+        // check at collection: when the stale success lands, a state for
+        // the key exists and only the generation mismatch drops it.
         let out = probes.tick(
             NODE,
             std::slice::from_ref(&pod),
@@ -1836,6 +1838,22 @@ mod tests {
             &mut rs,
             &runner,
             20,
+        );
+        assert!(!out.status["p"].ready);
+        assert_eq!(probes.len(), 1, "new incarnation state exists");
+        assert_eq!(gate.started(), 1, "old probe still in flight, no dispatch");
+        gate.release();
+        wait_idle(&probes);
+        // The old incarnation's success must not make the new container
+        // ready; instead its own probe is dispatched at once (fresh state,
+        // still due) in the tick that collects and drops the stale result.
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &runner,
+            30,
         );
         assert!(
             !out.status["p"].ready,
@@ -1849,7 +1867,7 @@ mod tests {
             &rt.list(),
             &mut rs,
             &runner,
-            30,
+            40,
         );
         assert!(out.status["p"].ready);
     }
