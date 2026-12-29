@@ -2,7 +2,8 @@
 //!
 //! Each container gets a directory `<root>/<pod>/<container>/` holding
 //! segment files named `<base offset, 20 digits>.seg`. A segment is a run of
-//! records `[len: u32 LE][crc32: u32 LE][payload]`; a record's offset is its
+//! records `[0: u32][magic: u32][len: u32 LE][crc32: u32 LE][len ^ magic: u32 LE][payload]`;
+//! a record's offset is its
 //! sequence number in the container's stream. The writer starts a new segment
 //! when the current one would exceed `Caps::segment_bytes`, and deletes the
 //! oldest segments while the directory exceeds `Caps::total_bytes` (the
@@ -14,7 +15,19 @@
 //! incomplete record at the end of the newest segment is a torn write: the
 //! reader stops there and the writer truncates it on open. A record whose CRC
 //! does not match, or a short record in an older segment, is corruption and
-//! is reported as [`LogError::Corrupt`].
+//! is reported as [`LogError::Corrupt`]. The per-record magic (and the
+//! `len ^ magic` check word, which a damaged length field breaks) makes a
+//! damaged header corruption too, instead of a torn tail that would silently
+//! truncate every record after it.
+//!
+//! Segments written before the magic existed hold legacy records
+//! `[len: u32 LE][crc32: u32 LE][payload]` and stay readable. Framing is
+//! detected per segment from its first word: empty payloads are never
+//! written, so a legacy segment's first length is non-zero, while a new
+//! segment starts with the zero sentinel word; the two cannot be confused.
+//! The writer never mixes framings in one segment: appending to a legacy
+//! segment rolls to a fresh segment first, so a legacy segment is only ever
+//! read, never extended.
 //!
 //! This is the agent's I/O shell, not a sans-IO core: it reads and writes files.
 
@@ -24,7 +37,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-const HEADER: usize = 8;
+/// Bytes in a new-framing record header (see the module docs).
+const HEADER: usize = 20;
+/// Bytes in a legacy record header: `[len: u32 LE][crc32: u32 LE]`.
+const LEGACY_HEADER: usize = 8;
+/// Per-record magic, stored as the second header word; the last header word
+/// is `len ^ MAGIC`, so corrupting the length field breaks the check.
+const MAGIC: u32 = 0x464C_4C47; // "FLLG"
 
 #[derive(Debug)]
 pub enum LogError {
@@ -79,6 +98,9 @@ pub struct SegmentWriter {
     /// A segment file was created or deleted since the last successful
     /// `sync`, so the directory entry itself needs an fsync.
     dir_unsynced: bool,
+    /// The current segment holds legacy-framing records. The first append
+    /// rolls to a fresh segment instead of mixing framings in one file.
+    legacy: bool,
     /// Test seam: when set, the next record write stores only this many bytes
     /// and fails, like ENOSPC in the middle of `write_all`.
     #[cfg(test)]
@@ -114,6 +136,7 @@ impl SegmentWriter {
             r => (r?, true),
         };
         let (recs, valid) = parse(&bytes, &path, true)?;
+        let legacy = is_legacy(&bytes[..valid as usize]);
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         file.set_len(valid)?;
         Ok(SegmentWriter {
@@ -128,6 +151,7 @@ impl SegmentWriter {
             dirty: valid != bytes.len() as u64,
             pending_sync: Vec::new(),
             dir_unsynced: !dir_existed || !file_existed,
+            legacy,
             #[cfg(test)]
             fail_after: None,
             #[cfg(test)]
@@ -164,7 +188,8 @@ impl SegmentWriter {
         let len = u32::try_from(payload.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "record over 4 GiB"))?;
         let rec = (HEADER + payload.len()) as u64;
-        if self.size > 0 && self.size + rec > self.caps.segment_bytes {
+        // A legacy segment is never extended with new-framing records.
+        if self.size > 0 && (self.legacy || self.size + rec > self.caps.segment_bytes) {
             let new = OpenOptions::new()
                 .create_new(true)
                 .append(true)
@@ -176,10 +201,14 @@ impl SegmentWriter {
             self.dirty = false;
             self.dir_unsynced = true;
             self.size = 0;
+            self.legacy = false;
         }
         let mut buf = Vec::with_capacity(rec as usize);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&MAGIC.to_le_bytes());
         buf.extend_from_slice(&len.to_le_bytes());
         buf.extend_from_slice(&crc32(payload).to_le_bytes());
+        buf.extend_from_slice(&(len ^ MAGIC).to_le_bytes());
         buf.extend_from_slice(payload);
         // One write per record, so a reader sees either a whole or a short record.
         if let Err(e) = self.write_record(&buf) {
@@ -349,26 +378,80 @@ fn read_listing(segs: &[(u64, PathBuf)], from: u64) -> Result<Vec<(u64, Vec<u8>)
     Ok(out)
 }
 
+/// Whether `bytes` (a whole segment, or its valid prefix) holds legacy
+/// records. Detection is per segment from the first word: a legacy segment
+/// starts with a non-zero length (empty payloads are never written), a new
+/// segment with the zero sentinel word. An empty segment is neither; it is
+/// reported as new framing, which is what the writer will put in it.
+fn is_legacy(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && u32::from_le_bytes(bytes[..4].try_into().unwrap()) != 0
+}
+
 /// Parse whole records, returning them and the byte length they cover. Stops
-/// at an incomplete or zero-length record (torn tail). In the `newest`
-/// segment a CRC mismatch on the last record (the one ending at the end of
-/// the file) is also a torn tail: without fsync a crash can persist the
-/// length header but not the payload. A mismatch on a record followed by more
-/// bytes, or in an older segment, is `Corrupt`.
-// shortcut: a corrupted length field in the newest segment looks like a torn
-// tail and the writer truncates the records after it; add a per-record magic
-// or a trailing length if that matters.
+/// at an incomplete record (torn tail). In the `newest` segment a CRC
+/// mismatch on the last record (the one ending at the end of the file) is
+/// also a torn tail: without fsync a crash can persist the header but not
+/// the payload. A mismatch on a record followed by more bytes, or in an
+/// older segment, is `Corrupt`.
+///
+/// In new framing a full header whose sentinel, magic, or `len ^ magic`
+/// check word does not match is `Corrupt` in any segment, including the
+/// newest: a torn write leaves either fewer bytes than a header or a whole
+/// header whose payload is cut short, never a whole header with a bad
+/// magic. A damaged length field breaks the check word, so it is
+/// reported instead of truncating the records after it. Legacy framing has
+/// no magic to check, so it keeps the old rule (a zero or oversized length
+/// stops the parse); legacy segments are read-only and age out through
+/// retention.
 fn parse(bytes: &[u8], path: &Path, newest: bool) -> Result<(Vec<Vec<u8>>, u64), LogError> {
+    if is_legacy(bytes) {
+        return parse_legacy(bytes, path, newest);
+    }
     let mut pos = 0;
     let mut recs = Vec::new();
     while bytes.len() - pos >= HEADER {
+        let word =
+            |off: usize| u32::from_le_bytes(bytes[pos + off..pos + off + 4].try_into().unwrap());
+        let (sentinel, magic, len, crc, check) = (word(0), word(4), word(8), word(12), word(16));
+        if sentinel != 0 || magic != MAGIC || check != len ^ MAGIC || len == 0 {
+            return Err(LogError::Corrupt {
+                segment: path.to_path_buf(),
+                pos: pos as u64,
+            });
+        }
+        let end = pos + HEADER + len as usize;
+        if end > bytes.len() {
+            break; // header whole, payload cut short: torn tail
+        }
+        let payload = &bytes[pos + HEADER..end];
+        if crc32(payload) != crc {
+            if newest && end == bytes.len() {
+                break;
+            }
+            return Err(LogError::Corrupt {
+                segment: path.to_path_buf(),
+                pos: pos as u64,
+            });
+        }
+        recs.push(payload.to_vec());
+        pos = end;
+    }
+    Ok((recs, pos as u64))
+}
+
+/// [`parse`] for a legacy segment: `[len: u32 LE][crc32: u32 LE][payload]`
+/// records, stopping at a zero or oversized length (torn tail).
+fn parse_legacy(bytes: &[u8], path: &Path, newest: bool) -> Result<(Vec<Vec<u8>>, u64), LogError> {
+    let mut pos = 0;
+    let mut recs = Vec::new();
+    while bytes.len() - pos >= LEGACY_HEADER {
         let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
         let crc = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
-        let end = pos + HEADER + len;
+        let end = pos + LEGACY_HEADER + len;
         if len == 0 || end > bytes.len() {
             break;
         }
-        let payload = &bytes[pos + HEADER..end];
+        let payload = &bytes[pos + LEGACY_HEADER..end];
         if crc32(payload) != crc {
             if newest && end == bytes.len() {
                 break;
@@ -642,19 +725,20 @@ mod tests {
     fn failed_append_leaves_no_partial_record_after_rotation() {
         let d = tmp("failed-append-rot");
         let mut w = SegmentWriter::open(&d, BIG).unwrap();
-        // Three 18-byte records fill segment 0 to 54 of 64 bytes.
-        for i in 0..3 {
+        // Two 30-byte records fill segment 0 to 60 of 64 bytes.
+        for i in 0..2 {
             w.append(&rec(i)).unwrap();
         }
         assert_eq!(segments(&d).unwrap().len(), 1);
-        // The fourth does not fit, so it rotates to segment 3 and then fails mid-write.
+        // The third does not fit, so it rotates to segment 2 and then fails mid-write.
         w.fail_after = Some(3);
-        assert!(w.append(&rec(3)).is_err());
+        assert!(w.append(&rec(2)).is_err());
         assert_eq!(
             segments(&d).unwrap().len(),
             2,
             "the failing append must rotate"
         );
+        w.append(&rec(2)).unwrap();
         w.append(&rec(3)).unwrap();
         w.append(&rec(4)).unwrap();
         let want: Vec<_> = (0..5).map(|i| (i, rec(i))).collect();
@@ -674,9 +758,9 @@ mod tests {
         for i in 0..10 {
             w.append(&rec(i)).unwrap();
         }
-        // 18-byte records in 64-byte segments: 3 per segment.
+        // 30-byte records in 64-byte segments: 2 per segment.
         let bases: Vec<u64> = segments(&d).unwrap().iter().map(|s| s.0).collect();
-        assert_eq!(bases, vec![0, 3, 6, 9]);
+        assert_eq!(bases, vec![0, 2, 4, 6, 8]);
         let all: Vec<_> = (0..10).map(|i| (i, rec(i))).collect();
         assert_eq!(read_from(&d, 0).unwrap(), all);
         assert_eq!(read_from(&d, 5).unwrap(), all[5..]);
@@ -707,8 +791,8 @@ mod tests {
             assert!(total <= caps.total_bytes, "total {total} after {i}");
         }
         let got = read_from(&d, 0).unwrap();
-        // Segments of 54 bytes: only the newest two (15..18, 18..20) fit.
-        assert_eq!(got, (15..20).map(|i| (i, rec(i))).collect::<Vec<_>>());
+        // Segments of 60 bytes: only the newest two (16..18, 18..20) fit.
+        assert_eq!(got, (16..20).map(|i| (i, rec(i))).collect::<Vec<_>>());
     }
 
     #[test]
@@ -849,6 +933,138 @@ mod tests {
             let want: Vec<_> = (0..4).map(|i| (i, rec(i))).collect();
             assert_eq!(read_from(&d, 0).unwrap(), want, "tail {tail:?}");
         }
+    }
+
+    #[test]
+    fn corrupted_length_or_magic_in_newest_segment_is_corrupt_not_a_torn_tail() {
+        // Length field of a non-final record: oversized, so the old framing
+        // stopped there and silently truncated every record after it.
+        for (name, off, val) in [
+            ("len-huge", 8usize, u32::MAX),
+            ("len-zero", 8, 0),
+            ("len-off-by-one", 8, 11),
+            ("magic", 4, 0xDEAD_BEEF),
+            ("sentinel", 0, 1),
+        ] {
+            let d = tmp(name);
+            let mut w = SegmentWriter::open(
+                &d,
+                Caps {
+                    segment_bytes: 1 << 20,
+                    total_bytes: u64::MAX,
+                },
+            )
+            .unwrap();
+            for i in 0..3 {
+                w.append(&rec(i)).unwrap();
+            }
+            drop(w);
+            let (_, seg) = segments(&d).unwrap().pop().unwrap();
+            let mut b = fs::read(&seg).unwrap();
+            // Corrupt the first (non-final) record's header word at `off`.
+            b[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            fs::write(&seg, b).unwrap();
+            assert!(
+                matches!(read_from(&d, 0), Err(LogError::Corrupt { pos: 0, .. })),
+                "{name} must be corruption, not a torn tail"
+            );
+            assert!(
+                matches!(SegmentWriter::open(&d, BIG), Err(LogError::Corrupt { .. })),
+                "{name}: the writer must refuse to truncate past it"
+            );
+        }
+        // A genuinely incomplete final record still truncates cleanly:
+        // fewer bytes than a header, and a whole header with a cut payload.
+        let d = tmp("torn-final");
+        let mut w = SegmentWriter::open(&d, BIG).unwrap();
+        w.append(&rec(0)).unwrap();
+        drop(w);
+        let (_, seg) = segments(&d).unwrap().pop().unwrap();
+        let whole = fs::read(&seg).unwrap();
+        for cut in [whole.len() - 1, HEADER + 3, HEADER - 1, 5] {
+            fs::write(&seg, &whole[..cut]).unwrap();
+            assert_eq!(read_from(&d, 0).unwrap(), vec![], "cut {cut}");
+            assert_eq!(SegmentWriter::open(&d, BIG).unwrap().next_offset(), 0);
+        }
+    }
+
+    /// A hand-built legacy segment: `[len][crc][payload]` records.
+    fn legacy_segment(payloads: &[&[u8]]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for p in payloads {
+            b.extend_from_slice(&(p.len() as u32).to_le_bytes());
+            b.extend_from_slice(&crc32(p).to_le_bytes());
+            b.extend_from_slice(p);
+        }
+        b
+    }
+
+    #[test]
+    fn legacy_segment_reads_back_and_appending_rolls_to_a_new_segment() {
+        let d = tmp("legacy");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(seg_path(&d, 0), legacy_segment(&[b"old one", b"old two"])).unwrap();
+        // Read back identically, with no new-framing record involved.
+        assert_eq!(
+            read_from(&d, 0).unwrap(),
+            vec![(0, b"old one".to_vec()), (1, b"old two".to_vec())]
+        );
+        // The writer rolls to a fresh segment instead of mixing framings,
+        // even though the legacy segment is far below the size cap.
+        let mut w = SegmentWriter::open(&d, BIG).unwrap();
+        assert_eq!(w.next_offset(), 2);
+        w.append(&rec(2)).unwrap();
+        w.append(&rec(3)).unwrap();
+        let bases: Vec<u64> = segments(&d).unwrap().iter().map(|s| s.0).collect();
+        assert_eq!(bases, vec![0, 2], "append must roll off the legacy segment");
+        // The legacy segment is untouched and the stream reads back in
+        // order with no gap, across the framing change.
+        assert_eq!(
+            fs::read(seg_path(&d, 0)).unwrap(),
+            legacy_segment(&[b"old one", b"old two"])
+        );
+        assert_eq!(
+            read_from(&d, 0).unwrap(),
+            vec![
+                (0, b"old one".to_vec()),
+                (1, b"old two".to_vec()),
+                (2, rec(2)),
+                (3, rec(3)),
+            ]
+        );
+        // Reopening now sees a new-framing newest segment and appends in
+        // place (no further roll until the size cap).
+        drop(w);
+        let mut w = SegmentWriter::open(
+            &d,
+            Caps {
+                segment_bytes: 1 << 20,
+                total_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+        assert_eq!(w.next_offset(), 4);
+        w.append(&rec(4)).unwrap();
+        assert_eq!(segments(&d).unwrap().len(), 2);
+        assert_eq!(read_from(&d, 4).unwrap(), vec![(4, rec(4))]);
+    }
+
+    #[test]
+    fn legacy_torn_tail_is_truncated_and_still_rolls() {
+        let d = tmp("legacy-torn");
+        fs::create_dir_all(&d).unwrap();
+        let mut b = legacy_segment(&[b"kept"]);
+        b.extend_from_slice(&[9, 0, 0, 0, 1, 2]); // torn legacy record
+        fs::write(seg_path(&d, 0), b).unwrap();
+        let mut w = SegmentWriter::open(&d, BIG).unwrap();
+        assert_eq!(w.next_offset(), 1);
+        w.append(&rec(1)).unwrap();
+        assert_eq!(
+            read_from(&d, 0).unwrap(),
+            vec![(0, b"kept".to_vec()), (1, rec(1))]
+        );
+        let bases: Vec<u64> = segments(&d).unwrap().iter().map(|s| s.0).collect();
+        assert_eq!(bases, vec![0, 1]);
     }
 
     #[test]
