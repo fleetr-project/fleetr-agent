@@ -62,10 +62,17 @@ pub struct SegmentWriter {
     file: File,
     size: u64,
     next: u64,
+    /// Set when a partial record could not be truncated away: the segment
+    /// tail is corrupt, so no later append may write after it. Reopening
+    /// the writer truncates the torn tail and clears this.
+    poisoned: bool,
     /// Test seam: when set, the next record write stores only this many bytes
     /// and fails, like ENOSPC in the middle of `write_all`.
     #[cfg(test)]
     fail_after: Option<usize>,
+    /// Test seam: when set, the next truncate of a partial record fails.
+    #[cfg(test)]
+    fail_truncate: bool,
 }
 
 impl SegmentWriter {
@@ -91,8 +98,11 @@ impl SegmentWriter {
             file,
             size: valid,
             next: base + recs.len() as u64,
+            poisoned: false,
             #[cfg(test)]
             fail_after: None,
+            #[cfg(test)]
+            fail_truncate: false,
         })
     }
 
@@ -106,6 +116,12 @@ impl SegmentWriter {
     // shortcut: no fsync, so a host crash can lose the newest records; add
     // one per tick if logs must survive power loss.
     pub fn append(&mut self, payload: &[u8]) -> Result<(), LogError> {
+        if self.poisoned {
+            return Err(io::Error::other(
+                "segment writer poisoned: a partial record could not be truncated; reopen to recover",
+            )
+            .into());
+        }
         if payload.is_empty() {
             return Ok(());
         }
@@ -127,10 +143,12 @@ impl SegmentWriter {
         if let Err(e) = self.write_record(&buf) {
             // write_all may have stored part of the record. Cut it off so the
             // next append does not bury it in the middle of the segment. If
-            // the truncate fails too, the write error is still the one reported.
-            // shortcut: if this truncate fails the writer is not poisoned, so the
-            // next append can bury the partial bytes; poison it if that shows up.
-            let _ = self.file.set_len(self.size);
+            // the truncate fails too, poison the writer so no later append
+            // writes after the partial bytes; the write error is still the
+            // one reported for this append.
+            if self.truncate_partial().is_err() {
+                self.poisoned = true;
+            }
             return Err(e.into());
         }
         self.size += rec;
@@ -145,6 +163,16 @@ impl SegmentWriter {
             return Err(io::Error::other("injected short write"));
         }
         self.file.write_all(buf)
+    }
+
+    /// Truncate the segment back to the last whole record after a failed
+    /// write stored part of the next one.
+    fn truncate_partial(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_truncate) {
+            return Err(io::Error::other("injected truncate failure"));
+        }
+        self.file.set_len(self.size)
     }
 
     fn enforce_total(&mut self) -> Result<(), LogError> {
@@ -470,6 +498,37 @@ mod tests {
         assert_eq!(got, want);
         // A fresh writer sees the same stream.
         assert_eq!(SegmentWriter::open(&d, BIG).unwrap().next_offset(), 3);
+    }
+
+    #[test]
+    fn failed_truncate_poisons_the_writer_until_reopen() {
+        let d = tmp("failed-truncate");
+        let mut w = SegmentWriter::open(&d, BIG).unwrap();
+        w.append(&rec(0)).unwrap();
+        // Short write, and the truncate that would cut the partial record
+        // off fails too: the writer must refuse every later append rather
+        // than bury the partial bytes mid-segment.
+        w.fail_after = Some(5);
+        w.fail_truncate = true;
+        assert!(matches!(w.append(&rec(1)), Err(LogError::Io(_))));
+        assert_eq!(w.next_offset(), 1);
+        let (_, seg) = segments(&d).unwrap().pop().unwrap();
+        let before = fs::read(&seg).unwrap();
+        assert!(matches!(w.append(&rec(1)), Err(LogError::Io(_))));
+        assert_eq!(
+            fs::read(&seg).unwrap(),
+            before,
+            "a poisoned append must not write anything"
+        );
+        assert_eq!(w.next_offset(), 1);
+        drop(w);
+        // Reopening truncates the torn tail and recovers the records
+        // written before the failure; appends work again.
+        let mut w = SegmentWriter::open(&d, BIG).unwrap();
+        assert_eq!(w.next_offset(), 1);
+        assert_eq!(read_from(&d, 0).unwrap(), vec![(0, rec(0))]);
+        w.append(&rec(1)).unwrap();
+        assert_eq!(read_from(&d, 0).unwrap(), vec![(0, rec(0)), (1, rec(1))]);
     }
 
     #[test]
