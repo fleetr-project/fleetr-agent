@@ -8,7 +8,10 @@
 //! oldest segments while the directory exceeds `Caps::total_bytes` (the
 //! segment being written is never deleted).
 //!
-//! An incomplete record at the end of the newest segment is a torn write: the
+//! Appends are durable against host power loss only after
+//! [`SegmentWriter::sync`]; [`PodLogs::pump`] syncs once per container per
+//! batch, so records of a successful pump survive a host crash. An
+//! incomplete record at the end of the newest segment is a torn write: the
 //! reader stops there and the writer truncates it on open. A record whose CRC
 //! does not match, or a short record in an older segment, is corruption and
 //! is reported as [`LogError::Corrupt`].
@@ -66,6 +69,16 @@ pub struct SegmentWriter {
     /// tail is corrupt, so no later append may write after it. Reopening
     /// the writer truncates the torn tail and clears this.
     poisoned: bool,
+    /// Appends (or a torn-tail truncation on open) to the current segment
+    /// that no successful `sync` has covered yet.
+    dirty: bool,
+    /// Rotated-away segment files with appends no successful `sync` has
+    /// covered yet; syncing only the current segment would leave the
+    /// records written earlier in the same batch non-durable.
+    pending_sync: Vec<File>,
+    /// A segment file was created or deleted since the last successful
+    /// `sync`, so the directory entry itself needs an fsync.
+    dir_unsynced: bool,
     /// Test seam: when set, the next record write stores only this many bytes
     /// and fails, like ENOSPC in the middle of `write_all`.
     #[cfg(test)]
@@ -73,6 +86,16 @@ pub struct SegmentWriter {
     /// Test seam: when set, the next truncate of a partial record fails.
     #[cfg(test)]
     fail_truncate: bool,
+    /// Test seam: when set, the next `sync` fails without syncing.
+    #[cfg(test)]
+    fail_sync: bool,
+    /// Test seam: successful segment-file fsyncs, so tests can prove a
+    /// sync happened (durability itself is not observable without a crash).
+    #[cfg(test)]
+    file_syncs: usize,
+    /// Test seam: successful directory fsyncs.
+    #[cfg(test)]
+    dir_syncs: usize,
 }
 
 impl SegmentWriter {
@@ -80,14 +103,15 @@ impl SegmentWriter {
     /// segment. Fails with `Corrupt` if a record of the newest segment other than
     /// its last has a bad CRC.
     pub fn open(dir: &Path, caps: Caps) -> Result<Self, LogError> {
+        let dir_existed = dir.is_dir();
         fs::create_dir_all(dir)?;
         let (base, path) = match segments(dir)?.pop() {
             Some(last) => last,
             None => (0, seg_path(dir, 0)),
         };
-        let bytes = match fs::read(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            r => r?,
+        let (bytes, file_existed) = match fs::read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), false),
+            r => (r?, true),
         };
         let (recs, valid) = parse(&bytes, &path, true)?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -99,10 +123,21 @@ impl SegmentWriter {
             size: valid,
             next: base + recs.len() as u64,
             poisoned: false,
+            // A truncated torn tail is a write like any other: it is only
+            // durable once a sync covers it.
+            dirty: valid != bytes.len() as u64,
+            pending_sync: Vec::new(),
+            dir_unsynced: !dir_existed || !file_existed,
             #[cfg(test)]
             fail_after: None,
             #[cfg(test)]
             fail_truncate: false,
+            #[cfg(test)]
+            fail_sync: false,
+            #[cfg(test)]
+            file_syncs: 0,
+            #[cfg(test)]
+            dir_syncs: 0,
         })
     }
 
@@ -112,9 +147,10 @@ impl SegmentWriter {
     }
 
     /// Append one record. Empty payloads are skipped: a zero-length record
-    /// is indistinguishable from a zero-filled torn tail.
-    // shortcut: no fsync, so a host crash can lose the newest records; add
-    // one per tick if logs must survive power loss.
+    /// is indistinguishable from a zero-filled torn tail. The record is
+    /// durable against host power loss only after [`SegmentWriter::sync`]
+    /// succeeds; `PodLogs::pump` syncs once per container per batch rather
+    /// than paying an fsync per record.
     pub fn append(&mut self, payload: &[u8]) -> Result<(), LogError> {
         if self.poisoned {
             return Err(io::Error::other(
@@ -129,10 +165,16 @@ impl SegmentWriter {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "record over 4 GiB"))?;
         let rec = (HEADER + payload.len()) as u64;
         if self.size > 0 && self.size + rec > self.caps.segment_bytes {
-            self.file = OpenOptions::new()
+            let new = OpenOptions::new()
                 .create_new(true)
                 .append(true)
                 .open(seg_path(&self.dir, self.next))?;
+            let old = std::mem::replace(&mut self.file, new);
+            if self.dirty {
+                self.pending_sync.push(old);
+            }
+            self.dirty = false;
+            self.dir_unsynced = true;
             self.size = 0;
         }
         let mut buf = Vec::with_capacity(rec as usize);
@@ -153,7 +195,57 @@ impl SegmentWriter {
         }
         self.size += rec;
         self.next += 1;
+        self.dirty = true;
         self.enforce_total()
+    }
+
+    /// Make every append so far durable against host power loss: fsync
+    /// each rotated-away segment still holding unsynced appends, then the
+    /// current segment, then the directory if a segment file was created
+    /// or deleted since the last successful sync (so the directory entry
+    /// itself is durable). On failure nothing is marked synced and no
+    /// offset moves, so a later `sync` retries the whole batch and later
+    /// appends still extend a gapless run.
+    pub fn sync(&mut self) -> Result<(), LogError> {
+        if self.poisoned {
+            return Err(io::Error::other(
+                "segment writer poisoned: a partial record could not be truncated; reopen to recover",
+            )
+            .into());
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_sync) {
+            return Err(io::Error::other("injected sync failure").into());
+        }
+        for f in &self.pending_sync {
+            f.sync_all()?;
+            #[cfg(test)]
+            {
+                self.file_syncs += 1;
+            }
+        }
+        self.file.sync_all()?;
+        #[cfg(test)]
+        {
+            self.file_syncs += 1;
+        }
+        if self.dir_unsynced {
+            File::open(&self.dir)?.sync_all()?;
+            #[cfg(test)]
+            {
+                self.dir_syncs += 1;
+            }
+        }
+        self.pending_sync.clear();
+        self.dirty = false;
+        self.dir_unsynced = false;
+        Ok(())
+    }
+
+    /// Whether appends exist that no successful `sync` has covered yet,
+    /// including a batch whose sync (or a later append in it) failed.
+    fn needs_sync(&self) -> bool {
+        self.dirty || !self.pending_sync.is_empty() || self.dir_unsynced
     }
 
     fn write_record(&mut self, buf: &[u8]) -> io::Result<()> {
@@ -188,6 +280,8 @@ impl SegmentWriter {
                 break;
             }
             fs::remove_file(p)?;
+            // The deletion is only durable once the directory is synced.
+            self.dir_unsynced = true;
             total -= len;
         }
         Ok(())
@@ -414,8 +508,11 @@ impl PodLogs {
     }
 
     /// Drain new output of every container the runtime lists into its
-    /// segments, one record per non-empty chunk. Continues past failures and
-    /// returns them. Call before applying `Stop` ops so final output is kept.
+    /// segments, one record per non-empty chunk, then sync that container
+    /// once: records of a container this pump reports no failure for are
+    /// durable against host power loss, at a cost of one fsync per
+    /// container per pump. Continues past failures and returns them. Call
+    /// before applying `Stop` ops so final output is kept.
     pub fn pump(&mut self, rt: &mut impl ContainerRuntime) -> Vec<(ContainerKey, LogError)> {
         let mut failed = Vec::new();
         for c in rt.list() {
@@ -443,8 +540,18 @@ impl PodLogs {
         // rotatable while still coalescing ordinary output.
         let chunk = (self.caps.segment_bytes / 2).max(1) as usize;
         let writer = self.writers.get_mut(key).unwrap();
+        let mut appended = false;
         for part in out.chunks(chunk) {
             writer.append(part)?;
+            appended = true;
+        }
+        // Sync once per batch, not per record. Also sync when this pump
+        // appended nothing but an earlier batch is still unsynced (its
+        // sync or a later append in it failed), so a successful pump
+        // never leaves earlier records non-durable. A sync failure is
+        // reported for this container like an append failure.
+        if appended || writer.needs_sync() {
+            writer.sync()?;
         }
         Ok(())
     }
@@ -947,6 +1054,123 @@ mod tests {
         // A missing root is not an error.
         let mut logs = PodLogs::new(tmp("reclaim-missing"), BIG);
         assert!(logs.reclaim_except(&BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn pump_syncs_once_per_batch_and_reopen_sees_the_records() {
+        let root = tmp("pump-sync");
+        let mut rt = FakeRuntime::default();
+        let k = started(&mut rt, "p");
+        let mut logs = PodLogs::new(&root, BIG);
+        assert!(logs.pump(&mut rt).is_empty());
+        let w = logs.writers.get(&k).unwrap();
+        // One batch: one segment fsync, plus the directory fsync for the
+        // newly created segment file. A pump with nothing new syncs not
+        // at all.
+        assert_eq!((w.file_syncs, w.dir_syncs), (1, 1));
+        assert!(!w.needs_sync());
+        assert!(logs.pump(&mut rt).is_empty());
+        let w = logs.writers.get(&k).unwrap();
+        assert_eq!((w.file_syncs, w.dir_syncs), (1, 1));
+        // A multi-chunk drain is still one sync for the batch.
+        rt.emit(&k, &[b'x'; 100]);
+        assert!(logs.pump(&mut rt).is_empty());
+        let w = logs.writers.get(&k).unwrap();
+        assert!(w.file_syncs >= 2 && !w.needs_sync(), "batch must be synced");
+        // Records are readable from a freshly opened reader and writer on
+        // the same directory, gapless from offset 0.
+        let dir = logs.dir(&k).unwrap();
+        let got = read_from(&dir, 0).unwrap();
+        assert_eq!(got[0], (0, b"started img\n".to_vec()));
+        for (i, (o, _)) in got.iter().enumerate() {
+            assert_eq!(*o, i as u64, "offsets must be gapless");
+        }
+        assert_eq!(
+            SegmentWriter::open(&dir, BIG).unwrap().next_offset(),
+            got.len() as u64
+        );
+    }
+
+    #[test]
+    fn sync_failure_is_reported_and_a_later_pump_stays_gapless() {
+        let root = tmp("pump-sync-fail");
+        let mut rt = FakeRuntime::default();
+        let p = started(&mut rt, "p");
+        let q = started(&mut rt, "q");
+        let mut logs = PodLogs::new(&root, BIG);
+        assert!(logs.pump(&mut rt).is_empty());
+        // The next sync of p fails; q must still be pumped.
+        logs.writers.get_mut(&p).unwrap().fail_sync = true;
+        rt.emit(&p, b"one\n");
+        rt.emit(&q, b"other\n");
+        let failed = logs.pump(&mut rt);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, p);
+        assert!(matches!(failed[0].1, LogError::Io(_)));
+        assert_eq!(
+            logs.read(&q, 0).unwrap(),
+            vec![(0, b"started img\n".to_vec()), (1, b"other\n".to_vec())]
+        );
+        // The failed sync moved no offset and left the batch marked
+        // unsynced; even a pump with no new output retries it.
+        assert!(logs.writers.get(&p).unwrap().needs_sync());
+        let syncs = logs.writers.get(&p).unwrap().file_syncs;
+        assert!(logs.pump(&mut rt).is_empty());
+        let w = logs.writers.get(&p).unwrap();
+        assert!(!w.needs_sync() && w.file_syncs > syncs);
+        // A later successful pump appends after the unsynced batch,
+        // producing a gapless run a fresh writer agrees with.
+        rt.emit(&p, b"two\n");
+        assert!(logs.pump(&mut rt).is_empty());
+        let want = vec![
+            (0, b"started img\n".to_vec()),
+            (1, b"one\n".to_vec()),
+            (2, b"two\n".to_vec()),
+        ];
+        assert_eq!(logs.read(&p, 0).unwrap(), want);
+        let dir = logs.dir(&p).unwrap();
+        assert_eq!(SegmentWriter::open(&dir, BIG).unwrap().next_offset(), 3);
+    }
+
+    #[test]
+    fn rotation_during_a_pump_syncs_the_new_and_old_segments() {
+        let root = tmp("pump-sync-rotation");
+        let mut rt = FakeRuntime::default();
+        let k = started(&mut rt, "p");
+        let mut logs = PodLogs::new(&root, BIG);
+        assert!(logs.pump(&mut rt).is_empty());
+        let (files, dirs) = {
+            let w = logs.writers.get(&k).unwrap();
+            (w.file_syncs, w.dir_syncs)
+        };
+        // One drain that crosses at least one rotation boundary (64-byte
+        // segments, 32-byte chunks).
+        rt.emit(&k, &[b'y'; 200]);
+        assert!(logs.pump(&mut rt).is_empty());
+        let dir = logs.dir(&k).unwrap();
+        assert!(segments(&dir).unwrap().len() > 1, "must have rotated");
+        let w = logs.writers.get(&k).unwrap();
+        // The new segment's directory entry was synced, and more than the
+        // current segment file was synced: the rotated-away segment(s)
+        // holding earlier records of this batch were synced too.
+        assert!(w.dir_syncs > dirs, "new segment dir entry must be synced");
+        assert!(
+            w.file_syncs >= files + 2,
+            "old and new segments must both be synced"
+        );
+        assert!(!w.needs_sync() && w.pending_sync.is_empty());
+        // Reopening sees every record, gapless.
+        let got = read_from(&dir, 0).unwrap();
+        assert_eq!(got[0], (0, b"started img\n".to_vec()));
+        let payload: Vec<u8> = got[1..].iter().flat_map(|(_, r)| r.clone()).collect();
+        assert_eq!(payload, vec![b'y'; 200]);
+        for (i, (o, _)) in got.iter().enumerate() {
+            assert_eq!(*o, i as u64, "offsets must be gapless");
+        }
+        assert_eq!(
+            SegmentWriter::open(&dir, BIG).unwrap().next_offset(),
+            got.len() as u64
+        );
     }
 
     #[test]
