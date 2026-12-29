@@ -7,3 +7,6 @@ publish = false
 
 [dependencies]
 fleetr-api = { git = "https://github.com/fleetr-project/fleetr-api", branch = "main" }
+# `statvfs` for the disk free-space/inode sample (fleetr-agent#39);
+# general-purpose, already used by fleetr-runtime.
+libc = "0.2"

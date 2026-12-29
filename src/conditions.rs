@@ -10,6 +10,14 @@
 //!
 //! - **Disk error latches immediately**: one observation carrying a disk
 //!   error sets the condition, with `since_ms` at the error's timestamp.
+//!   A `statvfs` sample whose free space or free inodes are at or below
+//!   the configured permille thresholds counts as such an error at the
+//!   sample time, so a filling disk raises the condition before writes
+//!   start failing (fleetr-agent#39).
+//! - **Unknown disk is neither full nor healthy**: a failed `statvfs`
+//!   (or a sample with no usable totals) never latches the condition
+//!   and never clears a latched one; it restarts the healthy window,
+//!   like unknown memory.
 //! - **Memory pressure must be sustained**: the pressure signal has to
 //!   stay on continuously for `memory_latch_ms` before it latches, so a
 //!   transient single-sample spike never becomes a condition.
@@ -53,6 +61,16 @@ pub struct ConditionConfig {
     /// many permille (900 = 90% used). Clamped to at most 1000; `0`
     /// counts every usage sample, even 0 bytes used, as pressure.
     pub memory_pressure_permille: u32,
+    /// The disk counts as full when free space (`f_bavail / f_blocks`)
+    /// is at or below this many permille (50 = 5% free). Clamped to
+    /// at most 1000; `0` counts only a completely full filesystem.
+    pub disk_free_space_permille: u32,
+    /// The disk counts as full when free inodes (`f_favail / f_files`)
+    /// are at or below this many permille. Same clamping as
+    /// `disk_free_space_permille`. A filesystem reporting zero total
+    /// inodes (some overlay/tmpfs setups) makes this dimension
+    /// unknown, not full.
+    pub disk_free_inode_permille: u32,
     /// How long memory pressure must hold continuously before it
     /// latches. `0` latches on the first pressured sample.
     pub memory_latch_ms: u64,
@@ -64,10 +82,13 @@ pub struct ConditionConfig {
 
 impl Default for ConditionConfig {
     fn default() -> Self {
-        // Hypothesis (see module docs): 90% used, sustained 30 s,
-        // clears after 60 s healthy.
+        // Hypothesis (see module docs): 90% memory used, sustained
+        // 30 s, clears after 60 s healthy; disk full at 5% free
+        // space or 5% free inodes.
         Self {
             memory_pressure_permille: 900,
+            disk_free_space_permille: 50,
+            disk_free_inode_permille: 50,
             memory_latch_ms: 30_000,
             clear_window_ms: 60_000,
         }
@@ -91,14 +112,44 @@ pub enum MemorySignal {
     Pressure(bool),
 }
 
+/// One `statvfs` reading of the sampled filesystem: blocks and
+/// inodes available to unprivileged users (`f_bavail`, `f_favail`)
+/// out of their totals (`f_blocks`, `f_files`). A total of 0 makes
+/// that dimension unknown, never full or empty; both totals 0
+/// makes the whole sample unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSample {
+    pub available_blocks: u64,
+    pub total_blocks: u64,
+    pub available_inodes: u64,
+    pub total_inodes: u64,
+}
+
+/// How the disk signal reaches the monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskSignal {
+    /// The disk behaved and no sample was taken (error-event-only
+    /// samplers): a healthy observation.
+    Healthy,
+    /// A disk error seen since the previous observation (a failed
+    /// volume write, a failed stat) at this timestamp. A future
+    /// timestamp is clamped to `now_ms`.
+    Error(u64),
+    /// A free-space/inode reading the monitor compares against the
+    /// configured thresholds; at or below either threshold it is a
+    /// disk error at `now_ms`.
+    Usage(DiskSample),
+    /// The disk could not be sampled this tick (e.g. `statvfs`
+    /// failed): neither full nor healthy, so it can neither latch
+    /// nor clear the condition.
+    Unknown,
+}
+
 /// One explicit observation fed to [`ConditionMonitor::observe`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Observation {
     pub now_ms: u64,
-    /// Timestamp of a disk error seen since the previous observation
-    /// (a failed volume write, a failed stat), or `None` when the
-    /// disk behaved. A future timestamp is clamped to `now_ms`.
-    pub disk_error_at_ms: Option<u64>,
+    pub disk: DiskSignal,
     /// `None` when memory could not be sampled this tick.
     pub memory: Option<MemorySignal>,
 }
@@ -236,6 +287,8 @@ pub struct ConditionMonitor {
 impl ConditionMonitor {
     pub fn new(mut config: ConditionConfig) -> Self {
         config.memory_pressure_permille = config.memory_pressure_permille.min(1000);
+        config.disk_free_space_permille = config.disk_free_space_permille.min(1000);
+        config.disk_free_inode_permille = config.disk_free_inode_permille.min(1000);
         Self {
             config,
             disk: State::Clear,
@@ -260,9 +313,22 @@ impl ConditionMonitor {
     pub fn observe(&mut self, obs: Observation) -> NodeConditions {
         let now_ms = obs.now_ms.max(self.last_now_ms);
         self.last_now_ms = now_ms;
-        let (disk_signal, disk_since) = match obs.disk_error_at_ms {
-            Some(at_ms) => (Signal::Bad, at_ms.min(now_ms)),
-            None => (Signal::Healthy, now_ms),
+        let (disk_signal, disk_since) = match obs.disk {
+            DiskSignal::Error(at_ms) => (Signal::Bad, at_ms.min(now_ms)),
+            DiskSignal::Healthy => (Signal::Healthy, now_ms),
+            DiskSignal::Unknown => (Signal::Unknown, now_ms),
+            DiskSignal::Usage(sample) => match disk_sample_full(
+                sample,
+                self.config.disk_free_space_permille,
+                self.config.disk_free_inode_permille,
+            ) {
+                // At/below a free threshold is a disk error at the
+                // sample time, so the latch/clear hysteresis below
+                // applies unchanged.
+                Some(true) => (Signal::Bad, now_ms),
+                Some(false) => (Signal::Healthy, now_ms),
+                None => (Signal::Unknown, now_ms),
+            },
         };
         // Disk errors latch immediately (latch window 0).
         self.disk = advance(
@@ -304,6 +370,40 @@ impl ConditionMonitor {
     }
 }
 
+/// Pure disk-full decision for one [`DiskSample`]: `Some(true)`
+/// when free space or free inodes are at or below their permille
+/// threshold, `Some(false)` when at least one dimension is known
+/// and neither known dimension is at/below threshold, and `None`
+/// (unknown) when both totals are zero. A single zero total makes
+/// only that dimension unknown -- e.g. an overlay filesystem
+/// reporting zero total inodes still gets its free space judged.
+fn disk_sample_full(
+    sample: DiskSample,
+    free_space_permille: u32,
+    free_inode_permille: u32,
+) -> Option<bool> {
+    let dimension_full = |available: u64, total: u64, threshold_permille: u32| -> Option<bool> {
+        (total > 0).then(|| {
+            u128::from(available) * 1000 <= u128::from(threshold_permille) * u128::from(total)
+        })
+    };
+    let space = dimension_full(
+        sample.available_blocks,
+        sample.total_blocks,
+        free_space_permille,
+    );
+    let inodes = dimension_full(
+        sample.available_inodes,
+        sample.total_inodes,
+        free_inode_permille,
+    );
+    match (space, inodes) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    }
+}
+
 /// Host-side sampling behind a trait, so tests inject observations
 /// and never touch a real `/proc` or disk.
 pub trait HostSampler {
@@ -312,15 +412,16 @@ pub trait HostSampler {
     fn sample(&mut self, now_ms: u64) -> Observation;
 }
 
-/// Real sampler: memory from `/proc/meminfo`, disk errors recorded
-/// by the caller when a volume write/stat fails.
-// shortcut: disk sampling is error-event driven only; a statvfs
-// free-space/inode check is deferred because it needs a libc
-// dependency decision for this crate. Revisit when NodeConditions
-// gains a disk-full signal or the runtime exposes statvfs.
+/// Real sampler: memory from `/proc/meminfo`, disk free
+/// space/inodes from `statvfs` on the configured path (default
+/// `/`), plus disk errors recorded by the caller when a volume
+/// write/stat fails. A `statvfs` failure is an absent signal
+/// ([`DiskSignal::Unknown`]), never a fabricated healthy or full
+/// reading.
 #[derive(Debug, Clone)]
 pub struct ProcHostSampler {
     meminfo_path: PathBuf,
+    disk_path: PathBuf,
     pending_disk_error_ms: Option<u64>,
 }
 
@@ -332,12 +433,23 @@ impl Default for ProcHostSampler {
 
 impl ProcHostSampler {
     pub fn new() -> Self {
-        Self::with_meminfo_path("/proc/meminfo".into())
+        Self::with_paths("/proc/meminfo".into(), "/".into())
     }
 
     pub fn with_meminfo_path(meminfo_path: PathBuf) -> Self {
+        Self::with_paths(meminfo_path, "/".into())
+    }
+
+    /// Sample the filesystem at `disk_path` instead of `/` (tests
+    /// point this at a temp directory).
+    pub fn with_disk_path(disk_path: PathBuf) -> Self {
+        Self::with_paths("/proc/meminfo".into(), disk_path)
+    }
+
+    pub fn with_paths(meminfo_path: PathBuf, disk_path: PathBuf) -> Self {
         Self {
             meminfo_path,
+            disk_path,
             pending_disk_error_ms: None,
         }
     }
@@ -360,12 +472,52 @@ impl HostSampler for ProcHostSampler {
             .ok()
             .and_then(|text| parse_meminfo(&text))
             .map(MemorySignal::Usage);
+        // A noted error is carried once and wins over the sample;
+        // the next tick samples again, so a still-full disk keeps
+        // the condition latched through the usage signal.
+        let disk = match self.pending_disk_error_ms.take() {
+            Some(at_ms) => DiskSignal::Error(at_ms),
+            None => match statvfs_disk_sample(&self.disk_path) {
+                Some(sample) => DiskSignal::Usage(sample),
+                None => DiskSignal::Unknown,
+            },
+        };
         Observation {
             now_ms,
-            disk_error_at_ms: self.pending_disk_error_ms.take(),
+            disk,
             memory,
         }
     }
+}
+
+/// `statvfs` the filesystem at `path`. `None` on any failure
+/// (missing path, interior NUL, non-Unix platform): the caller
+/// reports that as an absent signal, not a reading.
+#[cfg(unix)]
+fn statvfs_disk_sample(path: &std::path::Path) -> Option<DiskSample> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is a valid NUL-terminated string for the
+    // call, and `stat` is a zeroed out-parameter `statvfs` fully
+    // writes on success; on failure we read nothing from it.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    // Field widths differ by platform (u64 on Linux, u32 on
+    // macOS); widen with a cast.
+    Some(DiskSample {
+        available_blocks: stat.f_bavail as u64,
+        total_blocks: stat.f_blocks as u64,
+        available_inodes: stat.f_favail as u64,
+        total_inodes: stat.f_files as u64,
+    })
+}
+
+#[cfg(not(unix))]
+fn statvfs_disk_sample(_path: &std::path::Path) -> Option<DiskSample> {
+    None
 }
 
 /// How often the agent re-publishes an unchanged conditions
@@ -392,14 +544,12 @@ pub const CONDITIONS_PUBLISH_INTERVAL_MS: u64 = 1_000;
 /// then the same change stays due, so a failed status write is
 /// retried next tick and never kills the agent loop.
 ///
-/// A tick whose memory sample is absent and which has nothing
-/// latched returns `None` even when a report would be due: the
-/// report would claim healthy memory nobody sampled, so the
-/// published report is left to go stale (unknown) instead. A
+/// A tick whose memory or disk sample is absent and which has
+/// nothing latched returns `None` even when a report would be
+/// due: the report would claim a healthy host nobody sampled, so
+/// the published report is left to go stale (unknown) instead. A
 /// latched condition still publishes on such a tick -- the latch
-/// is a fact the monitor holds, not a fresh health claim. The
-/// disk signal needs no such guard: it is error-event driven, so
-/// "no error noted" is the observation, not a missing sample.
+/// is a fact the monitor holds, not a fresh health claim.
 #[derive(Debug, Clone)]
 pub struct ConditionPublisher<S: HostSampler> {
     sampler: S,
@@ -447,11 +597,26 @@ impl<S: HostSampler> ConditionPublisher<S> {
             Some(MemorySignal::Usage(sample)) => sample.total_bytes > 0,
             None => false,
         };
+        // A usage sample with no usable totals is unknown to the
+        // monitor, so it does not count as sampled here either.
+        let disk_sampled = match obs.disk {
+            DiskSignal::Unknown => false,
+            DiskSignal::Usage(sample) => disk_sample_full(
+                sample,
+                self.monitor.config.disk_free_space_permille,
+                self.monitor.config.disk_free_inode_permille,
+            )
+            .is_some(),
+            DiskSignal::Healthy | DiskSignal::Error(_) => true,
+        };
         let conditions = self.monitor.observe(obs);
-        if !memory_sampled && !conditions.disk_error() && !conditions.memory_pressure() {
-            // Nothing latched and memory unknown: publishing would
-            // fabricate a healthy report. Stay silent and let any
-            // earlier report go stale.
+        if (!memory_sampled || !disk_sampled)
+            && !conditions.disk_error()
+            && !conditions.memory_pressure()
+        {
+            // Nothing latched and a signal unknown: publishing
+            // would fabricate a healthy report. Stay silent and
+            // let any earlier report go stale.
             return None;
         }
         let due = match self.last_published {
@@ -517,6 +682,8 @@ mod tests {
     fn config() -> ConditionConfig {
         ConditionConfig {
             memory_pressure_permille: 900,
+            disk_free_space_permille: 50,
+            disk_free_inode_permille: 50,
             memory_latch_ms: 30_000,
             clear_window_ms: 60_000,
         }
@@ -525,7 +692,7 @@ mod tests {
     fn pressured(now_ms: u64) -> Observation {
         Observation {
             now_ms,
-            disk_error_at_ms: None,
+            disk: DiskSignal::Healthy,
             memory: Some(MemorySignal::Usage(MemorySample {
                 used_bytes: 950,
                 total_bytes: 1000,
@@ -536,7 +703,7 @@ mod tests {
     fn healthy(now_ms: u64) -> Observation {
         Observation {
             now_ms,
-            disk_error_at_ms: None,
+            disk: DiskSignal::Healthy,
             memory: Some(MemorySignal::Usage(MemorySample {
                 used_bytes: 500,
                 total_bytes: 1000,
@@ -547,7 +714,7 @@ mod tests {
     fn disk_error(now_ms: u64, at_ms: u64) -> Observation {
         Observation {
             now_ms,
-            disk_error_at_ms: Some(at_ms),
+            disk: DiskSignal::Error(at_ms),
             memory: Some(MemorySignal::Pressure(false)),
         }
     }
@@ -628,7 +795,7 @@ mod tests {
     fn unknown_memory_breaks_pending_and_clearing_runs() {
         let unknown = |now_ms| Observation {
             now_ms,
-            disk_error_at_ms: None,
+            disk: DiskSignal::Healthy,
             memory: None,
         };
         let mut m = ConditionMonitor::new(config());
@@ -651,7 +818,7 @@ mod tests {
         cfg.memory_latch_ms = 0;
         let usage = |used, total| Observation {
             now_ms: 0,
-            disk_error_at_ms: None,
+            disk: DiskSignal::Healthy,
             memory: Some(MemorySignal::Usage(MemorySample {
                 used_bytes: used,
                 total_bytes: total,
@@ -675,7 +842,7 @@ mod tests {
     fn pressure_flag_signal_and_non_monotonic_clock() {
         let flag = |now_ms, on| Observation {
             now_ms,
-            disk_error_at_ms: None,
+            disk: DiskSignal::Healthy,
             memory: Some(MemorySignal::Pressure(on)),
         };
         let mut m = ConditionMonitor::new(config());
@@ -691,7 +858,7 @@ mod tests {
     fn backwards_clock_does_not_advance_the_latch_window() {
         let flag = |now_ms, on| Observation {
             now_ms,
-            disk_error_at_ms: None,
+            disk: DiskSignal::Healthy,
             memory: Some(MemorySignal::Pressure(on)),
         };
         let mut m = ConditionMonitor::new(config());
@@ -751,22 +918,22 @@ mod tests {
     /// shape; the clock comes from the publisher's tick.
     #[derive(Debug, Default)]
     struct FakeSampler {
-        script: std::collections::VecDeque<(Option<u64>, Option<MemorySignal>)>,
+        script: std::collections::VecDeque<(DiskSignal, Option<MemorySignal>)>,
     }
 
     impl HostSampler for FakeSampler {
         fn sample(&mut self, now_ms: u64) -> Observation {
-            let (disk_error_at_ms, memory) = self.script.pop_front().expect("script exhausted");
+            let (disk, memory) = self.script.pop_front().expect("script exhausted");
             Observation {
                 now_ms,
-                disk_error_at_ms,
+                disk,
                 memory,
             }
         }
     }
 
     fn publisher(
-        script: Vec<(Option<u64>, Option<MemorySignal>)>,
+        script: Vec<(DiskSignal, Option<MemorySignal>)>,
     ) -> ConditionPublisher<FakeSampler> {
         ConditionPublisher::new(
             FakeSampler {
@@ -788,11 +955,11 @@ mod tests {
         // Pressured from 0 (latches at 30_000), healthy from
         // 31_000 (clears at 91_000).
         let mut p = publisher(vec![
-            (None, usage(950)),
-            (None, usage(950)),
-            (None, usage(500)),
-            (None, usage(500)),
-            (None, usage(500)),
+            (DiskSignal::Healthy, usage(950)),
+            (DiskSignal::Healthy, usage(950)),
+            (DiskSignal::Healthy, usage(500)),
+            (DiskSignal::Healthy, usage(500)),
+            (DiskSignal::Healthy, usage(500)),
         ]);
         // First tick publishes immediately, nothing latched yet.
         let report = p.tick(0).expect("first report due");
@@ -829,15 +996,17 @@ mod tests {
         let mut p = ConditionPublisher::new(
             FakeSampler {
                 script: vec![
-                    (None, usage(500)),
-                    (None, usage(950)),
-                    (None, usage(950)),
-                    (None, usage(500)),
+                    (DiskSignal::Healthy, usage(500)),
+                    (DiskSignal::Healthy, usage(950)),
+                    (DiskSignal::Healthy, usage(950)),
+                    (DiskSignal::Healthy, usage(500)),
                 ]
                 .into(),
             },
             ConditionConfig {
                 memory_pressure_permille: 900,
+                disk_free_space_permille: 50,
+                disk_free_inode_permille: 50,
                 memory_latch_ms: 0,
                 clear_window_ms: 0,
             },
@@ -861,7 +1030,10 @@ mod tests {
 
     #[test]
     fn unmarked_report_stays_due_so_a_failed_write_is_retried() {
-        let mut p = publisher(vec![(Some(4_500), usage(500)), (None, usage(500))]);
+        let mut p = publisher(vec![
+            (DiskSignal::Error(4_500), usage(500)),
+            (DiskSignal::Healthy, usage(500)),
+        ]);
         let report = p.tick(5_000).expect("disk error due");
         assert_eq!(report.disk_error_since_ms, Some(4_500));
         // The write failed: never marked. The next tick, inside
@@ -876,11 +1048,11 @@ mod tests {
     #[test]
     fn absent_memory_sampling_does_not_fabricate_a_healthy_report() {
         let mut p = publisher(vec![
-            (None, None),
-            (None, usage(500)),
-            (None, None),
-            (None, None),
-            (Some(9_000), None),
+            (DiskSignal::Healthy, None),
+            (DiskSignal::Healthy, usage(500)),
+            (DiskSignal::Healthy, None),
+            (DiskSignal::Healthy, None),
+            (DiskSignal::Error(9_000), None),
         ]);
         // No memory sample and nothing latched: silence, not a
         // fresh all-healthy report.
@@ -906,8 +1078,136 @@ mod tests {
         s.note_disk_error(6_000);
         let obs = s.sample(8_000);
         assert_eq!(obs.memory, None);
-        // Earliest noted error wins, and it is carried exactly once.
-        assert_eq!(obs.disk_error_at_ms, Some(6_000));
-        assert_eq!(s.sample(9_000).disk_error_at_ms, None);
+        // Earliest noted error wins, and it is carried exactly once:
+        // the next sample is the statvfs reading, not the error again.
+        assert_eq!(obs.disk, DiskSignal::Error(6_000));
+        assert!(!matches!(s.sample(9_000).disk, DiskSignal::Error(_)));
+    }
+
+    fn disk_sample(
+        available_blocks: u64,
+        total_blocks: u64,
+        available_inodes: u64,
+        total_inodes: u64,
+    ) -> DiskSample {
+        DiskSample {
+            available_blocks,
+            total_blocks,
+            available_inodes,
+            total_inodes,
+        }
+    }
+
+    #[test]
+    fn disk_threshold_decision_below_at_above_and_zero_totals() {
+        // Thresholds 50 permille free on both dimensions; inodes
+        // comfortably free while space varies.
+        let full = |s| disk_sample_full(s, 50, 50);
+        assert_eq!(full(disk_sample(49, 1000, 500, 1000)), Some(true));
+        // Exactly at the threshold counts as full.
+        assert_eq!(full(disk_sample(50, 1000, 500, 1000)), Some(true));
+        assert_eq!(full(disk_sample(51, 1000, 500, 1000)), Some(false));
+        // Inodes alone can make it full.
+        assert_eq!(full(disk_sample(500, 1000, 50, 1000)), Some(true));
+        assert_eq!(full(disk_sample(500, 1000, 51, 1000)), Some(false));
+        // Zero totals are unknown, never full or empty.
+        assert_eq!(full(disk_sample(0, 0, 0, 0)), None);
+        // One zero total leaves the other dimension to decide
+        // (overlay filesystems report zero total inodes).
+        assert_eq!(full(disk_sample(500, 1000, 0, 0)), Some(false));
+        assert_eq!(full(disk_sample(0, 0, 10, 1000)), Some(true));
+        // Available above total (inconsistent sampler) is not full
+        // and cannot overflow the comparison.
+        assert_eq!(full(disk_sample(u64::MAX, 1, u64::MAX, 1)), Some(false));
+    }
+
+    #[test]
+    fn full_disk_sample_latches_immediately_and_clears_per_window() {
+        let usage = |now_ms, sample| Observation {
+            now_ms,
+            disk: DiskSignal::Usage(sample),
+            memory: Some(MemorySignal::Pressure(false)),
+        };
+        let mut m = ConditionMonitor::new(config());
+        // 4% free space: latches at once, since the sample time.
+        let c = m.observe(usage(5_000, disk_sample(40, 1000, 500, 1000)));
+        assert!(c.disk_error());
+        assert_eq!(c.disk_error.unwrap().since_ms, 5_000);
+        // Healthy samples clear only after the full window.
+        assert!(m
+            .observe(usage(6_000, disk_sample(500, 1000, 500, 1000)))
+            .disk_error());
+        assert!(m
+            .observe(usage(65_999, disk_sample(500, 1000, 500, 1000)))
+            .disk_error());
+        assert!(!m
+            .observe(usage(66_000, disk_sample(500, 1000, 500, 1000)))
+            .disk_error());
+    }
+
+    #[test]
+    fn unknown_disk_neither_latches_nor_clears() {
+        let obs = |now_ms, disk| Observation {
+            now_ms,
+            disk,
+            memory: Some(MemorySignal::Pressure(false)),
+        };
+        let mut m = ConditionMonitor::new(config());
+        // Unknown alone never latches, however long it lasts.
+        assert!(!m.observe(obs(0, DiskSignal::Unknown)).disk_error());
+        assert!(!m
+            .observe(obs(1_000_000, DiskSignal::Usage(disk_sample(0, 0, 0, 0))))
+            .disk_error());
+        // Latch, start clearing, then lose the sample: the unknown
+        // tick restarts the healthy window instead of clearing.
+        assert!(m
+            .observe(obs(2_000_000, DiskSignal::Error(2_000_000)))
+            .disk_error());
+        assert!(m.observe(obs(2_001_000, DiskSignal::Healthy)).disk_error());
+        assert!(m.observe(obs(2_050_000, DiskSignal::Unknown)).disk_error());
+        assert!(m.observe(obs(2_051_000, DiskSignal::Healthy)).disk_error());
+        // 60 s after the first healthy sample is not enough anymore.
+        assert!(m.observe(obs(2_061_000, DiskSignal::Healthy)).disk_error());
+        assert!(!m.observe(obs(2_111_000, DiskSignal::Healthy)).disk_error());
+    }
+
+    #[test]
+    fn absent_disk_sampling_does_not_fabricate_a_healthy_report() {
+        let mut p = publisher(vec![
+            (DiskSignal::Unknown, usage(500)),
+            (DiskSignal::Healthy, usage(500)),
+        ]);
+        // No disk sample and nothing latched: silence, not a fresh
+        // all-healthy report.
+        assert_eq!(p.tick(0), None);
+        let report = p.tick(1_000).expect("first sampled report due");
+        assert_eq!(report.disk_error_since_ms, None);
+    }
+
+    #[test]
+    fn proc_sampler_statvfs_temp_dir_and_missing_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetr-agent-disk-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = ProcHostSampler::with_paths("/nonexistent/meminfo".into(), dir.clone());
+        let obs = s.sample(1_000);
+        // A real directory samples without error: a usage reading
+        // with a nonzero block total (fullness depends on the host
+        // disk, so only the shape is asserted).
+        match obs.disk {
+            DiskSignal::Usage(sample) => assert!(sample.total_blocks > 0),
+            other => panic!("expected usage sample, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // A missing path is an absent signal, never a fabricated
+        // healthy or full reading.
+        let mut s = ProcHostSampler::with_disk_path("/nonexistent/fleetr-disk-path".into());
+        assert_eq!(s.sample(2_000).disk, DiskSignal::Unknown);
     }
 }
