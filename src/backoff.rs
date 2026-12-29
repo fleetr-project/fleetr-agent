@@ -9,7 +9,7 @@
 //! all times are tick-granular (the agent ticks every 200 ms).
 
 use crate::sync::{plan, wanted, ContainerKey, ContainerState, Op, RunningContainer, Wanted};
-use fleetr_api::types::{Container, Pod};
+use fleetr_api::types::{Container, Pod, RestartPolicy};
 use std::collections::BTreeMap;
 
 /// Backoff constants. The defaults follow the kubelet's.
@@ -44,6 +44,7 @@ struct Entry {
     /// so the new start is not delayed.
     spec: Container,
     host_network: bool,
+    restart_policy: RestartPolicy,
     /// When the current run was started (the time of the `Start` plan).
     started_at: u64,
     /// Consecutive short runs so far; the next delay is `base << streak`.
@@ -63,6 +64,7 @@ impl Entry {
         Entry {
             spec: want.container.clone(),
             host_network: want.host_network,
+            restart_policy: want.restart_policy,
             started_at: now_ms,
             streak: 0,
             restarts: 0,
@@ -135,8 +137,11 @@ impl RestartTracker {
         // Prune keys that are gone and entries whose spec (or network mode)
         // changed.
         self.entries.retain(|k, e| {
-            want.get(k)
-                .is_some_and(|w| e.spec == w.container && e.host_network == w.host_network)
+            want.get(k).is_some_and(|w| {
+                e.spec == w.container
+                    && e.host_network == w.host_network
+                    && e.restart_policy == w.restart_policy
+            })
         });
 
         for (key, w) in want {
@@ -146,9 +151,14 @@ impl RestartTracker {
             let live = running
                 .iter()
                 .any(|r| same(r) && r.state == ContainerState::Running);
-            let exited = running
-                .iter()
-                .any(|r| same(r) && matches!(r.state, ContainerState::Exited { .. }));
+            // Only an exit the restart policy restarts starts a delay;
+            // a terminal exit is never restarted, so it must not arm
+            // backoff or count as a pending restart.
+            let exited = running.iter().any(|r| {
+                same(r)
+                    && matches!(r.state, ContainerState::Exited { code }
+                        if w.restart_policy.restarts_on_exit(code))
+            });
             if live {
                 self.entries
                     .entry(key.clone())

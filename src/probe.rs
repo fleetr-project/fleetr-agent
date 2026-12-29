@@ -33,24 +33,29 @@
 //!   [`crate::sync::plan`] ignores `Failed` Pods, so once the caller stores
 //!   the returned status in the Pod passed to `plan`, the containers are
 //!   stopped and never started again.
+//! - **Restart policy** (`spec.restartPolicy`): a terminal exit is not
+//!   restarted. Under `Never` a non-zero exit fails the Pod at once; when
+//!   every container has exited with code 0 under `Never` or `OnFailure`
+//!   the Pod is `Succeeded`. A container that completed (exit 0 under
+//!   `OnFailure`) while others still run is left exited and the Pod
+//!   stays in its phase until the rest finish. A liveness failure under
+//!   `Never` also fails the Pod instead of restarting the container.
 //!
 //! An `Exec` probe always fails (see [`NetProbeRunner`]): a Pod with an `Exec`
 //! readiness probe is never ready, and one with an `Exec` liveness probe is
 //! restarted until its budget is spent and it is `Failed`, although
 //! `fleetr-api` validation still accepts `Exec` probes.
 //!
-//! Wiring note: the caller must store the returned status (notably `Failed`)
-//! in the Pods it passes to `plan_with_backoff` *before* planning. A `Failed`
-//! reported for an exited container is only visible while it is still listed
-//! `Exited`; if it is not persisted before the backoff expires, the next plan
-//! restarts the container once more.
+//! Wiring note: the caller must store the returned status (notably the
+//! terminal `Failed`/`Succeeded`) in the Pods it passes to
+//! `plan_with_backoff` *before* planning, and remember a terminal
+//! decision until the API lists it: once the stored phase stops the
+//! containers, the exit that decided it is no longer listed, so a Pod
+//! the API still shows as `Running` would otherwise be started again.
 //!
 //! Probes dial the Pod IP the runtime reports for the Pod's containers.
 //! `host_network` Pods (and containers adopted from before Pod networking
 //! existed, which report no Pod IP) are probed on `127.0.0.1` instead.
-// shortcut: restart policy is always "Always", so `Succeeded` is not
-// reachable (an exit with code 0 is restarted like any other exit); revisit
-// when PodSpec grows a restartPolicy field.
 // shortcut: a same-spec container deleted and recreated entirely between
 // two ticks, reporting the same Pod IP, is indistinguishable from the old
 // incarnation (RunningContainer carries no incarnation id), so a probe
@@ -59,7 +64,7 @@
 
 use crate::backoff::RestartTracker;
 use crate::sync::{wanted, ContainerKey, ContainerState, Op, RunningContainer};
-use fleetr_api::types::{Container, Pod, PodPhase, PodStatus, Probe};
+use fleetr_api::types::{Container, Pod, PodPhase, PodStatus, Probe, RestartPolicy};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
@@ -418,7 +423,10 @@ impl ProbeTracker {
         let mut ops = Vec::new();
         let mut failed_keys: Vec<ContainerKey> = Vec::new();
         for key in restart_keys {
-            if restarts.restart_count(&key) >= self.cfg.max_restarts {
+            if want[&key].restart_policy == RestartPolicy::Never
+                || restarts.restart_count(&key) >= self.cfg.max_restarts
+            {
+                // `Never` restarts nothing, liveness kills included.
                 failed_keys.push(key);
             } else {
                 restarts.request_restart(&key, &want[&key], now_ms);
@@ -427,16 +435,26 @@ impl ProbeTracker {
                 ops.push(Op::Stop(key));
             }
         }
-        // Exited containers whose restart budget is spent.
+        // Exited containers whose restart budget is spent, and terminal
+        // failures under `Never`. A terminal exit 0 spends no budget.
         for (key, w) in &want {
-            let exited = running.iter().any(|r| {
-                &r.key == key
-                    && matches!(r.state, ContainerState::Exited { .. })
-                    && r.spec == w.container
-                    && r.host_network == w.host_network
+            let exit_code = running.iter().find_map(|r| match r.state {
+                ContainerState::Exited { code }
+                    if &r.key == key
+                        && r.spec == w.container
+                        && r.host_network == w.host_network =>
+                {
+                    Some(code)
+                }
+                _ => None,
             });
-            if exited && restarts.restart_count(key) >= self.cfg.max_restarts {
-                failed_keys.push(key.clone());
+            if let Some(code) = exit_code {
+                let terminal_failure = w.restart_policy == RestartPolicy::Never && code != 0;
+                let budget_spent = w.restart_policy.restarts_on_exit(code)
+                    && restarts.restart_count(key) >= self.cfg.max_restarts;
+                if terminal_failure || budget_spent {
+                    failed_keys.push(key.clone());
+                }
             }
         }
 
@@ -447,6 +465,21 @@ impl ProbeTracker {
         }) {
             let name = &pod.metadata.name;
             let failed = failed_keys.iter().any(|k| &k.pod == name);
+            // Every container exited 0 under a policy that does not
+            // restart exit 0: the Pod completed. (`Always` restarts
+            // exit 0, so it never reaches `Succeeded` this way.)
+            let succeeded = !failed
+                && pod.spec.restart_policy != RestartPolicy::Always
+                && !pod.spec.containers.is_empty()
+                && pod.spec.containers.iter().all(|c| {
+                    running.iter().any(|r| {
+                        r.key.pod == *name
+                            && r.key.container == c.name
+                            && r.state == ContainerState::Exited { code: 0 }
+                            && r.spec == *c
+                            && r.host_network == pod.spec.host_network
+                    })
+                });
             let all_live = pod.spec.containers.iter().all(|c| {
                 live(&ContainerKey {
                     pod: name.clone(),
@@ -455,7 +488,7 @@ impl ProbeTracker {
             });
             // The Pod IP its running containers report; `host_network` Pods
             // have none, and a `Failed` Pod's address is released.
-            let pod_ip = if failed || pod.spec.host_network {
+            let pod_ip = if failed || succeeded || pod.spec.host_network {
                 None
             } else {
                 running
@@ -482,6 +515,13 @@ impl ProbeTracker {
             let st = if failed {
                 PodStatus {
                     phase: PodPhase::Failed,
+                    ready: false,
+                    pod_ip: None,
+                    ..Default::default()
+                }
+            } else if succeeded {
+                PodStatus {
+                    phase: PodPhase::Succeeded,
                     ready: false,
                     pod_ip: None,
                     ..Default::default()
@@ -893,6 +933,113 @@ mod tests {
             seen,
             vec![false, false, false, false, true, true, true, true, false]
         );
+    }
+
+    /// fleetr-agent#43: phase/restart decision per policy and exit
+    /// code, through one full agent pass (probe tick, store status,
+    /// plan with backoff, apply). Fails if the policy is ignored:
+    /// `Never`/`OnFailure` exit 0 would restart instead of succeeding.
+    #[test]
+    fn restart_policy_decides_the_terminal_phase() {
+        for (policy, code, phase, restarts) in [
+            (RestartPolicy::Always, 0, PodPhase::Running, true),
+            (RestartPolicy::Always, 1, PodPhase::Running, true),
+            (RestartPolicy::OnFailure, 0, PodPhase::Succeeded, false),
+            (RestartPolicy::OnFailure, 1, PodPhase::Running, true),
+            (RestartPolicy::Never, 0, PodPhase::Succeeded, false),
+            (RestartPolicy::Never, 1, PodPhase::Failed, false),
+        ] {
+            let mut p = pod(None, None);
+            p.spec.restart_policy = policy;
+            let mut h = H::new(p, cfg());
+            let r = script(true, &[]);
+            h.tick(0, &r); // start
+            h.tick(100, &r); // Running
+            assert_eq!(h.pod.status.phase, PodPhase::Running);
+            h.rt.exit(&key(), code);
+            // First pass after the exit: a terminal phase is decided
+            // here; a restart the policy allows is still in backoff.
+            let (_, ops) = h.tick(200, &r);
+            assert!(
+                !ops.iter().any(|o| matches!(o, Op::Start { .. })),
+                "{policy:?} exit {code} started without backoff: {ops:?}"
+            );
+            if !restarts {
+                assert_eq!(h.pod.status.phase, phase, "{policy:?} exit {code}");
+            }
+            // Past the backoff delay the allowed restart is planned; a
+            // terminal Pod is never restarted.
+            let (_, ops) = h.tick(200 + BACKOFF.base_ms, &r);
+            let started = ops.iter().any(|o| matches!(o, Op::Start { .. }));
+            assert_eq!(started, restarts, "{policy:?} exit {code}: {ops:?}");
+            // A restarted container is Running again next pass; a
+            // terminal Pod keeps its phase.
+            let (_, ops) = h.tick(300 + BACKOFF.base_ms, &r);
+            assert_eq!(h.pod.status.phase, phase, "{policy:?} exit {code}");
+            if !restarts {
+                assert!(
+                    !ops.iter().any(|o| matches!(o, Op::Start { .. })),
+                    "{policy:?} exit {code} restarted later: {ops:?}"
+                );
+                assert_eq!(h.restarts.restart_count(&key()), 0);
+                assert!(!h.pod.status.ready);
+                assert_eq!(h.pod.status.pod_ip, None);
+            } else {
+                assert_eq!(h.restarts.restart_count(&key()), 1);
+            }
+        }
+    }
+
+    /// fleetr-agent#43, multi-container: one container completing under
+    /// `OnFailure` does not succeed the Pod while another still runs,
+    /// and the completed container is not restarted; the Pod succeeds
+    /// when the last container exits 0.
+    #[test]
+    fn on_failure_pod_succeeds_only_when_every_container_completed() {
+        let mut p = pod(None, None);
+        p.spec.restart_policy = RestartPolicy::OnFailure;
+        p.spec.containers.push(Container {
+            name: "b".into(),
+            image: "img".into(),
+            ..Default::default()
+        });
+        let mut h = H::new(p, cfg());
+        let r = script(true, &[]);
+        h.tick(0, &r);
+        h.tick(100, &r);
+        assert_eq!(h.pod.status.phase, PodPhase::Running);
+        let b = ContainerKey {
+            pod: "p".into(),
+            container: "b".into(),
+        };
+        h.rt.exit(&key(), 0);
+        let (_, ops) = h.tick(200, &r);
+        assert_eq!(h.pod.status.phase, PodPhase::Running);
+        assert!(ops.is_empty(), "completed container touched: {ops:?}");
+        h.rt.exit(&b, 0);
+        h.tick(300, &r);
+        assert_eq!(h.pod.status.phase, PodPhase::Succeeded);
+    }
+
+    /// fleetr-agent#43: a liveness failure under `Never` fails the Pod
+    /// instead of restarting the container.
+    #[test]
+    fn liveness_failure_under_never_fails_the_pod() {
+        let mut p = pod(None, tcp());
+        p.spec.restart_policy = RestartPolicy::Never;
+        let c = ProbeConfig {
+            liveness_failure_threshold: 1,
+            ..cfg()
+        };
+        let mut h = H::new(p, c);
+        let r = script(false, &[]);
+        h.tick(0, &r); // start
+        let (out, _) = h.tick(100, &r); // liveness failure
+        assert!(out.ops.is_empty(), "no restart request: {:?}", out.ops);
+        assert_eq!(h.pod.status.phase, PodPhase::Failed);
+        let (_, ops) = h.tick(10_000, &r);
+        assert!(ops.is_empty(), "never restarted: {ops:?}");
+        assert_eq!(h.restarts.restart_count(&key()), 0);
     }
 
     #[test]

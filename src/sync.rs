@@ -6,7 +6,7 @@
 //! simply planned again next time.
 
 use crate::net::PodNetwork;
-use fleetr_api::types::{Container, Pod, PodPhase};
+use fleetr_api::types::{Container, Pod, PodPhase, RestartPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -40,13 +40,29 @@ pub struct RunningContainer {
     pub host_network: bool,
 }
 
-/// One wanted container: its spec plus the Pod's network mode. The mode is
-/// part of the wanted state, so flipping `host_network` restarts the
-/// container even when the container spec itself is unchanged.
+/// One wanted container: its spec plus the Pod's network mode and restart
+/// policy. The mode is part of the wanted state, so flipping
+/// `host_network` restarts the container even when the container spec
+/// itself is unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wanted {
     pub container: Container,
     pub host_network: bool,
+    pub restart_policy: RestartPolicy,
+}
+
+impl Wanted {
+    /// Whether `r` is this wanted container after a terminal exit: it
+    /// exited with the wanted spec and network mode, and the Pod's
+    /// restart policy does not restart that exit code. A terminal exit
+    /// is kept as-is (not stopped, not restarted) until the Pod's
+    /// terminal phase is stored, at which point the Pod leaves the
+    /// wanted set and the container is stopped like any other.
+    pub(crate) fn is_terminal_exit(&self, r: &RunningContainer) -> bool {
+        matches!(r.state, ContainerState::Exited { code } if !self.restart_policy.restarts_on_exit(code))
+            && r.spec == self.container
+            && r.host_network == self.host_network
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +210,7 @@ pub(crate) fn wanted(node: &str, pods: &[Pod]) -> BTreeMap<ContainerKey, Wanted>
                     Wanted {
                         container: c.clone(),
                         host_network: p.spec.host_network,
+                        restart_policy: p.spec.restart_policy,
                     },
                 )
             })
@@ -222,10 +239,16 @@ pub(crate) fn wanted(node: &str, pods: &[Pod]) -> BTreeMap<ContainerKey, Wanted>
 /// but stops are still emitted and `host_network` starts (which need no
 /// slice) go ahead.
 ///
+/// The Pod's `restartPolicy` decides what an exit means: an exit the
+/// policy restarts (`Always`, or `OnFailure` with a non-zero code) is
+/// stopped and started again; a terminal exit (`Never`, or `OnFailure`
+/// with code 0) is left in place, neither stopped nor restarted, so the
+/// probe tick can keep reporting the Pod's terminal phase from it until
+/// that phase is stored. Any spec change (probes included) still
+/// restarts, whatever the policy.
+///
 /// Output is deterministic: all stops first (frees resources and keys), then
 /// all starts, each group sorted by key.
-// shortcut: restart policy is always "Always" and any spec change (probes
-// included) restarts; revisit when PodSpec grows a restartPolicy field.
 pub fn plan(
     node: &str,
     pods: &[Pod],
@@ -241,7 +264,11 @@ pub fn plan(
                 .is_some_and(|w| r.spec == w.container && r.host_network == w.host_network)
     };
 
-    let mut stops: Vec<&RunningContainer> = running.iter().filter(|r| !keep(r)).collect();
+    let terminal = |r: &RunningContainer| want.get(&r.key).is_some_and(|w| w.is_terminal_exit(r));
+    let mut stops: Vec<&RunningContainer> = running
+        .iter()
+        .filter(|r| !keep(r) && !terminal(r))
+        .collect();
     stops.sort_by(|a, b| a.key.cmp(&b.key));
     stops.dedup_by(|a, b| a.key == b.key);
 
@@ -250,7 +277,10 @@ pub fn plan(
         if !network_ready && !w.host_network {
             continue; // no slice yet: this start would get no Pod IP
         }
-        if !running.iter().any(|r| &r.key == key && keep(r)) {
+        if !running
+            .iter()
+            .any(|r| &r.key == key && (keep(r) || w.is_terminal_exit(r)))
+        {
             ops.push(Op::Start {
                 key: key.clone(),
                 spec: w.container.clone(),
@@ -707,6 +737,57 @@ mod tests {
             ]
         );
         assert_eq!(rt.list()[0].state, ContainerState::Running);
+    }
+
+    /// fleetr-agent#43: the restart decision per policy and exit code.
+    /// The default Pod (no policy set) is `Always`. A terminal exit is
+    /// left in place: no Stop, no Start, and planning again is a fixed
+    /// point. This fails if the policy is ignored.
+    #[test]
+    fn restart_policy_decides_whether_an_exit_restarts() {
+        for (policy, code, restarts) in [
+            (RestartPolicy::Always, 0, true),
+            (RestartPolicy::Always, 1, true),
+            (RestartPolicy::OnFailure, 0, false),
+            (RestartPolicy::OnFailure, 1, true),
+            (RestartPolicy::Never, 0, false),
+            (RestartPolicy::Never, 1, false),
+        ] {
+            let mut pods = vec![pod("p", Some(NODE), vec![c("a", "img")])];
+            pods[0].spec.restart_policy = policy;
+            let mut rt = fake();
+            sync(&mut rt, &pods);
+            rt.exit(&key("p", "a"), code);
+            let ops = plan(NODE, &pods, &rt.list(), true);
+            if restarts {
+                assert_eq!(
+                    ops,
+                    vec![
+                        Op::Stop(key("p", "a")),
+                        Op::Start {
+                            key: key("p", "a"),
+                            spec: c("a", "img"),
+                            host_network: false
+                        }
+                    ],
+                    "{policy:?} exit {code} must restart"
+                );
+            } else {
+                assert_eq!(ops, vec![], "{policy:?} exit {code} is terminal");
+                // Still terminal on the next tick, and the exited
+                // container is still listed for the phase decision.
+                assert_eq!(plan(NODE, &pods, &rt.list(), true), vec![]);
+                assert_eq!(rt.list()[0].state, ContainerState::Exited { code });
+            }
+        }
+        // Default (field absent in the spec) behaves as Always, exit 0
+        // included.
+        let pods = vec![pod("p", Some(NODE), vec![c("a", "img")])];
+        assert_eq!(pods[0].spec.restart_policy, RestartPolicy::Always);
+        let mut rt = fake();
+        sync(&mut rt, &pods);
+        rt.exit(&key("p", "a"), 0);
+        assert_eq!(plan(NODE, &pods, &rt.list(), true).len(), 2);
     }
 
     #[test]
