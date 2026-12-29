@@ -4,10 +4,18 @@
 //! [`ProbeTracker::tick`] is the one entry point. Like
 //! [`crate::lease::LeaseRenewer`] it reads no clock (the caller passes
 //! `now_ms`); the only I/O is behind the [`ProbeRunner`] trait, so tests
-//! inject results. Per tick it
+//! inject results. Probes never run on the tick: a due probe is dispatched
+//! to a worker thread and its result is collected on a later tick, so a
+//! probe that hits its timeout cannot delay the tick (or lease renewal).
+//! At most `ProbeConfig::max_concurrent_probes` probes run at once; a due
+//! probe past that bound is skipped for this round (not queued) and retried
+//! on a later tick. A result is applied only to the container incarnation
+//! that dispatched it: if the Pod/container was deleted, recreated with a
+//! different spec, network mode or Pod IP, or stopped for a restart while
+//! the probe ran, the stale result is dropped. Per tick it
 //!
-//! 1. runs the probes that are due against containers that are running with
-//!    the wanted spec,
+//! 1. collects finished probe results and dispatches the probes that are
+//!    due against containers that are running with the wanted spec,
 //! 2. turns consecutive liveness failures into a restart request (a `Stop`
 //!    op, with the restart counted and delayed by the same
 //!    [`RestartTracker`] backoff as a crash), and
@@ -43,9 +51,11 @@
 // shortcut: restart policy is always "Always", so `Succeeded` is not
 // reachable (an exit with code 0 is restarted like any other exit); revisit
 // when PodSpec grows a restartPolicy field.
-// shortcut: probes run synchronously inside `tick`, so a probe that hits its
-// timeout delays the loop by up to `timeout_ms`; move them to worker threads
-// if the agent tick must stay at 200 ms with many slow probes.
+// shortcut: a same-spec container deleted and recreated entirely between
+// two ticks, reporting the same Pod IP, is indistinguishable from the old
+// incarnation (RunningContainer carries no incarnation id), so a probe
+// result dispatched before the recreate can still land on it; revisit if
+// the runtime listing grows an incarnation id.
 
 use crate::backoff::RestartTracker;
 use crate::sync::{wanted, ContainerKey, ContainerState, Op, RunningContainer};
@@ -53,6 +63,9 @@ use fleetr_api::types::{Container, Pod, PodPhase, PodStatus, Probe};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Probe timing and thresholds. The schema has no per-probe fields yet, so
@@ -74,6 +87,10 @@ pub struct ProbeConfig {
     /// continuous run of at least `BackoffConfig::stable_ms` (10 minutes by
     /// default), so only crashes inside that window spend the budget.
     pub max_restarts: u32,
+    /// Bound on probes running on worker threads at once. A due probe past
+    /// the bound is skipped for this round (never queued unboundedly) and
+    /// retried on a later tick. Values below 1 are treated as 1.
+    pub max_concurrent_probes: usize,
 }
 
 impl Default for ProbeConfig {
@@ -85,6 +102,7 @@ impl Default for ProbeConfig {
             readiness_failure_threshold: 1,
             liveness_failure_threshold: 3,
             max_restarts: 5,
+            max_concurrent_probes: 32,
         }
     }
 }
@@ -92,17 +110,13 @@ impl Default for ProbeConfig {
 /// Result of one probe run: `Err` carries the reason.
 pub type ProbeResult = Result<(), String>;
 
-/// Executes a probe against a container. The default is [`NetProbeRunner`].
-pub trait ProbeRunner {
+/// Executes a probe against a container on a worker thread. The default is
+/// [`NetProbeRunner`]. Implementations must be safe to call concurrently
+/// from several threads; a panic is caught and counted as a probe failure.
+pub trait ProbeRunner: Send + Sync {
     /// Run `probe` against the container at `host` (the Pod IP, or
     /// `127.0.0.1` for `host_network` Pods).
-    fn run(
-        &mut self,
-        key: &ContainerKey,
-        host: IpAddr,
-        probe: &Probe,
-        timeout_ms: u64,
-    ) -> ProbeResult;
+    fn run(&self, key: &ContainerKey, host: IpAddr, probe: &Probe, timeout_ms: u64) -> ProbeResult;
 }
 
 /// Std-only runner: `Tcp` connects, `Http` sends a `GET` and accepts a 2xx or
@@ -113,7 +127,7 @@ pub struct NetProbeRunner;
 
 impl ProbeRunner for NetProbeRunner {
     fn run(
-        &mut self,
+        &self,
         _key: &ContainerKey,
         host: IpAddr,
         probe: &Probe,
@@ -178,6 +192,14 @@ struct State {
     /// the state.
     spec: Container,
     host_network: bool,
+    /// Probe target when the state was created; a different Pod IP means a
+    /// recreated container, so the state (and any in-flight result for it)
+    /// is dropped.
+    host: IpAddr,
+    /// Incarnation id, unique per state creation. A worker result carries
+    /// the generation it was dispatched for and is dropped when it no
+    /// longer matches, so a result never lands on a recreated container.
+    generation: u64,
     next_due_ms: u64,
     successes: u32,
     failures: u32,
@@ -200,18 +222,54 @@ pub struct ProbeOutcome {
 /// Probe state for all containers of a Node. In-memory only: after an agent
 /// restart every probe starts from scratch (a Pod is not ready until its
 /// probe passes again).
-#[derive(Debug, Default)]
+/// One finished probe run, sent back from its worker thread.
+struct Completion {
+    key: ContainerKey,
+    kind: Kind,
+    generation: u64,
+    ok: bool,
+}
+
+#[derive(Debug)]
 pub struct ProbeTracker {
     cfg: ProbeConfig,
     states: BTreeMap<(ContainerKey, Kind), State>,
+    /// Dispatched probes whose result has not been collected yet, by the
+    /// generation they were dispatched for. Counts toward the concurrency
+    /// bound even when the state is already gone (the stale result is
+    /// dropped on collection).
+    in_flight: BTreeMap<(ContainerKey, Kind), u64>,
+    next_generation: u64,
+    tx: Sender<Completion>,
+    rx: Receiver<Completion>,
+    /// Worker threads still running (dispatched minus finished), shared
+    /// with the workers so callers can observe load without ticking.
+    running: Arc<AtomicUsize>,
+}
+
+impl Default for ProbeTracker {
+    fn default() -> Self {
+        ProbeTracker::new(ProbeConfig::default())
+    }
 }
 
 impl ProbeTracker {
     pub fn new(cfg: ProbeConfig) -> Self {
+        let (tx, rx) = channel();
         ProbeTracker {
             cfg,
             states: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            next_generation: 1,
+            tx,
+            rx,
+            running: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Probes currently executing on worker threads.
+    pub fn probes_running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
     }
 
     /// Number of tracked probes (for leak tests).
@@ -223,14 +281,15 @@ impl ProbeTracker {
         self.states.is_empty()
     }
 
-    /// Run due probes and decide statuses; see the module docs.
+    /// Collect finished probes, dispatch due ones to worker threads and
+    /// decide statuses; see the module docs. Never blocks on a probe.
     pub fn tick(
         &mut self,
         node: &str,
         pods: &[Pod],
         running: &[RunningContainer],
         restarts: &mut RestartTracker,
-        runner: &mut impl ProbeRunner,
+        runner: &Arc<dyn ProbeRunner>,
         now_ms: u64,
     ) -> ProbeOutcome {
         let want = wanted(node, pods);
@@ -246,11 +305,44 @@ impl ProbeTracker {
             })
         };
         let live = |k: &ContainerKey| live_entry(k).is_some();
+        // Probe target: the Pod IP, except `host_network` Pods live in the
+        // host namespace. A non-host container reporting no Pod IP is a
+        // legacy adopted container from before Pod networking, so it is
+        // still reachable on loopback.
+        let host_of = |k: &ContainerKey| {
+            live_entry(k).map(|entry| {
+                if entry.host_network {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                } else {
+                    entry
+                        .pod_ip
+                        .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4)
+                }
+            })
+        };
         self.states.retain(|(k, _), s| {
             want.get(k).is_some_and(|w| {
-                s.spec == w.container && s.host_network == w.host_network && live(k)
+                s.spec == w.container
+                    && s.host_network == w.host_network
+                    && host_of(k) == Some(s.host)
             })
         });
+
+        // Collect results finished since the last tick. A result whose
+        // incarnation is gone (state dropped above, or replaced by a new
+        // generation) is stale and dropped, never applied to the new
+        // container.
+        while let Ok(done) = self.rx.try_recv() {
+            let id = (done.key, done.kind);
+            if self.in_flight.get(&id) == Some(&done.generation) {
+                self.in_flight.remove(&id);
+            }
+            if let Some(st) = self.states.get_mut(&id) {
+                if st.generation == done.generation {
+                    record(&self.cfg, done.kind, st, done.ok);
+                }
+            }
+        }
 
         // A container observed running (or exited, with the exit not yet
         // accounted for) after a stable run earns a fresh restart budget
@@ -268,41 +360,54 @@ impl ProbeTracker {
         let mut restart_keys: Vec<ContainerKey> = Vec::new();
         for (key, w) in &want {
             let spec = &w.container;
-            let Some(entry) = live_entry(key) else {
+            let Some(host) = host_of(key) else {
                 continue;
-            };
-            // Probe target: the Pod IP, except `host_network` Pods live in
-            // the host namespace. A non-host container reporting no Pod IP
-            // is a legacy adopted container from before Pod networking, so
-            // it is still reachable on loopback.
-            let host = if w.host_network {
-                IpAddr::V4(Ipv4Addr::LOCALHOST)
-            } else {
-                entry
-                    .pod_ip
-                    .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4)
             };
             for (kind, probe) in [
                 (Kind::Readiness, &spec.readiness),
                 (Kind::Liveness, &spec.liveness),
             ] {
                 let Some(probe) = probe else { continue };
-                let st = self
-                    .states
-                    .entry((key.clone(), kind))
-                    .or_insert_with(|| State {
-                        spec: spec.clone(),
-                        host_network: w.host_network,
-                        next_due_ms: now_ms,
-                        successes: 0,
-                        failures: 0,
-                        ready: false,
-                    });
-                if now_ms >= st.next_due_ms {
-                    st.next_due_ms = now_ms.saturating_add(self.cfg.period_ms);
-                    let ok = runner.run(key, host, probe, self.cfg.timeout_ms).is_ok();
-                    record(&self.cfg, kind, st, ok);
+                let id = (key.clone(), kind);
+                if !self.states.contains_key(&id) {
+                    let generation = self.next_generation;
+                    self.next_generation += 1;
+                    self.states.insert(
+                        id.clone(),
+                        State {
+                            spec: spec.clone(),
+                            host_network: w.host_network,
+                            host,
+                            generation,
+                            next_due_ms: now_ms,
+                            successes: 0,
+                            failures: 0,
+                            ready: false,
+                        },
+                    );
                 }
+                // Dispatch when due, unless this probe is already running
+                // or the concurrency bound is reached; a skipped probe
+                // stays due and is retried next tick, never queued. The
+                // period runs from dispatch, as it ran from the start of
+                // the synchronous run before.
+                let dispatch = {
+                    let st = self.states.get_mut(&id).expect("just inserted");
+                    if now_ms >= st.next_due_ms
+                        && !self.in_flight.contains_key(&id)
+                        && self.in_flight.len() < self.cfg.max_concurrent_probes.max(1)
+                    {
+                        st.next_due_ms = now_ms.saturating_add(self.cfg.period_ms);
+                        Some(st.generation)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(generation) = dispatch {
+                    self.in_flight.insert(id.clone(), generation);
+                    self.dispatch(runner, key.clone(), kind, generation, host, probe.clone());
+                }
+                let st = self.states.get(&id).expect("just inserted");
                 if kind == Kind::Liveness && st.failures >= self.cfg.liveness_failure_threshold {
                     restart_keys.push(key.clone());
                 }
@@ -407,6 +512,56 @@ impl ProbeTracker {
     }
 }
 
+impl ProbeTracker {
+    /// Run one probe on a fresh worker thread; the result comes back over
+    /// the completion channel and is collected by a later tick.
+    fn dispatch(
+        &self,
+        runner: &Arc<dyn ProbeRunner>,
+        key: ContainerKey,
+        kind: Kind,
+        generation: u64,
+        host: IpAddr,
+        probe: Probe,
+    ) {
+        let runner = Arc::clone(runner);
+        let tx = self.tx.clone();
+        let worker_key = key.clone();
+        let running = Arc::clone(&self.running);
+        let timeout_ms = self.cfg.timeout_ms;
+        running.fetch_add(1, Ordering::SeqCst);
+        let spawned = std::thread::Builder::new()
+            .name("fleetr-probe".into())
+            .spawn(move || {
+                // A panicking runner is a failed probe, not a stuck
+                // in-flight entry that would block re-dispatch forever.
+                let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runner.run(&worker_key, host, &probe, timeout_ms).is_ok()
+                }))
+                .unwrap_or(false);
+                let _ = tx.send(Completion {
+                    key: worker_key,
+                    kind,
+                    generation,
+                    ok,
+                });
+                running.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            // No thread could be started: report a failed probe through
+            // the same channel so the in-flight entry is collected and
+            // the failure counts like any other.
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            let _ = self.tx.send(Completion {
+                key,
+                kind,
+                generation,
+                ok: false,
+            });
+        }
+    }
+}
+
 fn record(cfg: &ProbeConfig, kind: Kind, st: &mut State, ok: bool) {
     if ok {
         st.successes = st.successes.saturating_add(1);
@@ -448,20 +603,53 @@ mod tests {
         stable_ms: 600_000,
     };
 
-    /// Replays scripted results per probe kind; counts runs.
-    #[derive(Default)]
+    /// Replays scripted results per probe kind; counts runs. Shared
+    /// interior: probes run on worker threads, so every clone must draw
+    /// from the same scripted sequence.
+    #[derive(Clone, Default)]
     struct Script {
+        inner: Arc<std::sync::Mutex<ScriptInner>>,
+    }
+
+    #[derive(Default)]
+    struct ScriptInner {
         results: VecDeque<bool>,
+        /// Per (container, port) queues. Probes run in parallel, so a
+        /// single shared sequence cannot say which probe gets which
+        /// result; tests with several scripted probes key them by target.
+        by_target: BTreeMap<(String, u16), VecDeque<bool>>,
         default: bool,
         runs: usize,
         hosts: Vec<IpAddr>,
     }
 
+    impl Script {
+        fn runs(&self) -> usize {
+            self.inner.lock().unwrap().runs
+        }
+
+        fn hosts(&self) -> Vec<IpAddr> {
+            self.inner.lock().unwrap().hosts.clone()
+        }
+    }
+
     impl ProbeRunner for Script {
-        fn run(&mut self, _k: &ContainerKey, host: IpAddr, _p: &Probe, _t: u64) -> ProbeResult {
-            self.runs += 1;
-            self.hosts.push(host);
-            if self.results.pop_front().unwrap_or(self.default) {
+        fn run(&self, k: &ContainerKey, host: IpAddr, p: &Probe, _t: u64) -> ProbeResult {
+            let mut inner = self.inner.lock().unwrap();
+            inner.runs += 1;
+            inner.hosts.push(host);
+            let port = match p {
+                Probe::Tcp { port } | Probe::Http { port, .. } => *port,
+                Probe::Exec { .. } => 0,
+            };
+            let targeted = inner
+                .by_target
+                .get_mut(&(k.container.clone(), port))
+                .and_then(|q| q.pop_front());
+            if targeted
+                .or_else(|| inner.results.pop_front())
+                .unwrap_or(inner.default)
+            {
                 Ok(())
             } else {
                 Err("scripted failure".into())
@@ -471,11 +659,59 @@ mod tests {
 
     fn script(default: bool, results: &[bool]) -> Script {
         Script {
-            results: results.iter().copied().collect(),
-            default,
-            runs: 0,
-            hosts: Vec::new(),
+            inner: Arc::new(std::sync::Mutex::new(ScriptInner {
+                results: results.iter().copied().collect(),
+                by_target: BTreeMap::new(),
+                default,
+                runs: 0,
+                hosts: Vec::new(),
+            })),
         }
+    }
+
+    /// Scripted results keyed by (container name, probe port).
+    fn script_targets(default: bool, targets: &[(&str, u16, &[bool])]) -> Script {
+        let s = script(default, &[]);
+        {
+            let mut inner = s.inner.lock().unwrap();
+            for (container, port, results) in targets {
+                inner.by_target.insert(
+                    (container.to_string(), *port),
+                    results.iter().copied().collect(),
+                );
+            }
+        }
+        s
+    }
+
+    fn arc(runner: &Script) -> Arc<dyn ProbeRunner> {
+        Arc::new(runner.clone())
+    }
+
+    /// One settled tick at `now`: dispatch, wait for the workers, then tick
+    /// again at the same `now` to collect their results. This restores the
+    /// old synchronous observation point (result visible in the same pass)
+    /// for tests that are not about the asynchrony itself; the raw `tick`
+    /// tests below cover dispatch/collect timing explicitly.
+    fn settled(
+        probes: &mut ProbeTracker,
+        pods: &[Pod],
+        running: &[RunningContainer],
+        restarts: &mut RestartTracker,
+        runner: &Arc<dyn ProbeRunner>,
+        now: u64,
+    ) -> ProbeOutcome {
+        let first = probes.tick(NODE, pods, running, restarts, runner, now);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while probes.probes_running() > 0 {
+            assert!(std::time::Instant::now() < deadline, "probe worker stuck");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut out = probes.tick(NODE, pods, running, restarts, runner, now);
+        let mut ops = first.ops;
+        ops.extend(out.ops);
+        out.ops = ops;
+        out
     }
 
     fn tcp() -> Option<Probe> {
@@ -536,14 +772,14 @@ mod tests {
         }
 
         /// One agent pass: probes, store the status, plan with backoff, apply.
-        fn tick(&mut self, now: u64, runner: &mut Script) -> (ProbeOutcome, Vec<Op>) {
+        fn tick(&mut self, now: u64, runner: &Script) -> (ProbeOutcome, Vec<Op>) {
             let pods = [self.pod.clone()];
-            let out = self.probes.tick(
-                NODE,
+            let out = settled(
+                &mut self.probes,
                 &pods,
                 &self.rt.list(),
                 &mut self.restarts,
-                runner,
+                &arc(runner),
                 now,
             );
             if let Some(s) = out.status.get("p") {
@@ -569,12 +805,12 @@ mod tests {
     #[test]
     fn readiness_gates_ready_and_is_revocable() {
         let mut h = H::new(pod(tcp(), None), cfg());
-        let mut r = script(false, &[false, true, true, false]);
+        let r = script(false, &[false, true, true, false]);
         // t=0: container is started by the first pass; probes need it running.
-        h.tick(0, &mut r);
+        h.tick(0, &r);
         assert_eq!(h.pod.status.phase, PodPhase::Pending);
         // Running but readiness failing: Running, not ready.
-        h.tick(100, &mut r);
+        h.tick(100, &r);
         assert_eq!(
             h.pod.status,
             PodStatus {
@@ -585,12 +821,12 @@ mod tests {
             }
         );
         // Passing: ready.
-        h.tick(200, &mut r);
+        h.tick(200, &r);
         assert!(h.pod.status.ready);
-        h.tick(300, &mut r);
+        h.tick(300, &r);
         assert!(h.pod.status.ready);
         // Failing again: not ready, still Running, and no restart.
-        let (out, ops) = h.tick(400, &mut r);
+        let (out, ops) = h.tick(400, &r);
         assert_eq!(
             h.pod.status,
             PodStatus {
@@ -606,25 +842,25 @@ mod tests {
     #[test]
     fn probes_respect_the_period() {
         let mut h = H::new(pod(tcp(), None), cfg());
-        let mut r = script(true, &[]);
-        h.tick(0, &mut r); // start
-        h.tick(10, &mut r); // first run: immediate
-        assert_eq!(r.runs, 1);
-        h.tick(50, &mut r);
-        h.tick(109, &mut r);
-        assert_eq!(r.runs, 1);
-        h.tick(110, &mut r);
-        assert_eq!(r.runs, 2);
+        let r = script(true, &[]);
+        h.tick(0, &r); // start
+        h.tick(10, &r); // first run: immediate
+        assert_eq!(r.runs(), 1);
+        h.tick(50, &r);
+        h.tick(109, &r);
+        assert_eq!(r.runs(), 1);
+        h.tick(110, &r);
+        assert_eq!(r.runs(), 2);
     }
 
     #[test]
     fn container_without_probes_is_ready_when_running() {
         let mut h = H::new(pod(None, None), cfg());
-        let mut r = script(false, &[]);
-        h.tick(0, &mut r);
+        let r = script(false, &[]);
+        h.tick(0, &r);
         assert_eq!(h.pod.status.phase, PodPhase::Pending);
         assert!(!h.pod.status.ready);
-        h.tick(100, &mut r);
+        h.tick(100, &r);
         assert_eq!(
             h.pod.status,
             PodStatus {
@@ -634,7 +870,7 @@ mod tests {
                 ..Default::default()
             }
         );
-        assert_eq!(r.runs, 0);
+        assert_eq!(r.runs(), 0);
         assert!(h.probes.is_empty());
     }
 
@@ -646,10 +882,10 @@ mod tests {
             ..cfg()
         };
         let mut h = H::new(pod(tcp(), None), c);
-        let mut r = script(false, &[true, false, true, true, false, true, false, false]);
+        let r = script(false, &[true, false, true, true, false, true, false, false]);
         let mut seen = Vec::new();
         for i in 0..9u64 {
-            h.tick(i * 100, &mut r);
+            h.tick(i * 100, &r);
             seen.push(h.pod.status.ready);
         }
         // tick0 starts the container; probes then: T F T T F T F F
@@ -663,10 +899,10 @@ mod tests {
     fn liveness_restarts_once_after_threshold_via_backoff() {
         let mut h = H::new(pod(None, tcp()), cfg());
         // Threshold 3: F F T F F F -> only the last three consecutive failures count.
-        let mut r = script(false, &[false, false, true, false, false, false]);
-        h.tick(0, &mut r); // start
+        let r = script(false, &[false, false, true, false, false, false]);
+        h.tick(0, &r); // start
         for (i, t) in [100u64, 200, 300, 400, 500].into_iter().enumerate() {
-            let (out, _) = h.tick(t, &mut r);
+            let (out, _) = h.tick(t, &r);
             assert!(out.ops.is_empty(), "restart too early at tick {i}");
             assert!(h
                 .rt
@@ -675,17 +911,17 @@ mod tests {
                 .any(|c| c.state == ContainerState::Running));
         }
         // 3rd consecutive failure -> exactly one Stop; start is delayed.
-        let (out, _) = h.tick(600, &mut r);
+        let (out, _) = h.tick(600, &r);
         assert_eq!(out.ops, vec![Op::Stop(key())]);
         assert!(h.rt.list().is_empty());
         assert_eq!(h.restarts.backoff_until(&key()), Some(1_600));
-        let (out, ops) = h.tick(700, &mut r);
+        let (out, ops) = h.tick(700, &r);
         assert!(out.ops.is_empty() && ops.is_empty());
-        let (_, ops) = h.tick(1_600, &mut r);
+        let (_, ops) = h.tick(1_600, &r);
         assert!(matches!(ops.as_slice(), [Op::Start { .. }]));
         assert_eq!(h.restarts.restart_count(&key()), 1);
         // The new container starts with fresh probe state, no immediate re-kill.
-        let (out, _) = h.tick(1_700, &mut r);
+        let (out, _) = h.tick(1_700, &r);
         assert!(out.ops.is_empty());
         assert_eq!(h.restarts.restart_count(&key()), 1);
     }
@@ -697,17 +933,27 @@ mod tests {
             ..cfg()
         };
         let mut h = H::new(pod(None, tcp()), c);
-        let mut r = script(false, &[]);
-        h.tick(0, &mut r);
+        let r = script(false, &[]);
+        h.tick(0, &r);
         let pods = [h.pod.clone()];
-        let o1 = h
-            .probes
-            .tick(NODE, &pods, &h.rt.list(), &mut h.restarts, &mut r, 100);
+        let o1 = settled(
+            &mut h.probes,
+            &pods,
+            &h.rt.list(),
+            &mut h.restarts,
+            &arc(&r),
+            100,
+        );
         assert_eq!(o1.ops, vec![Op::Stop(key())]);
         // The caller dropped the Stop: container still running.
-        let o2 = h
-            .probes
-            .tick(NODE, &pods, &h.rt.list(), &mut h.restarts, &mut r, 300);
+        let o2 = settled(
+            &mut h.probes,
+            &pods,
+            &h.rt.list(),
+            &mut h.restarts,
+            &arc(&r),
+            300,
+        );
         assert_eq!(o2.ops, vec![Op::Stop(key())]);
         h.rt.stop(&key()).unwrap();
         plan_with_backoff(NODE, &pods, &h.rt.list(), &mut h.restarts, 1_100, true);
@@ -721,23 +967,23 @@ mod tests {
             ..cfg()
         };
         let mut h = H::new(pod(None, None), c);
-        let mut r = script(true, &[]);
+        let r = script(true, &[]);
         let mut now = 0;
-        h.tick(now, &mut r);
+        h.tick(now, &r);
         // Two crashes are restarted.
         for expected in 1..=2 {
             h.rt.exit(&key(), 1);
             now += 10;
-            h.tick(now, &mut r);
+            h.tick(now, &r);
             now = h.restarts.backoff_until(&key()).unwrap();
-            h.tick(now, &mut r);
+            h.tick(now, &r);
             assert_eq!(h.restarts.restart_count(&key()), expected);
-            h.tick(now + 1, &mut r); // status is decided from the listing before the plan
+            h.tick(now + 1, &r); // status is decided from the listing before the plan
             assert_eq!(h.pod.status.phase, PodPhase::Running);
         }
         // The third crash exceeds the budget: Failed, container removed, no Start.
         h.rt.exit(&key(), 1);
-        let (_, ops) = h.tick(now + 10, &mut r);
+        let (_, ops) = h.tick(now + 10, &r);
         assert_eq!(
             h.pod.status,
             PodStatus {
@@ -751,7 +997,7 @@ mod tests {
             "{ops:?}"
         );
         for t in [now + 20, now + 100_000] {
-            let (_, ops) = h.tick(t, &mut r);
+            let (_, ops) = h.tick(t, &r);
             assert!(ops.is_empty(), "{ops:?}");
         }
         assert!(h.rt.list().is_empty());
@@ -771,30 +1017,30 @@ mod tests {
             ..cfg()
         };
         let mut h = H::new(pod(None, None), c);
-        let mut r = script(true, &[]);
+        let r = script(true, &[]);
         let mut now = 0;
-        h.tick(now, &mut r);
+        h.tick(now, &r);
         for cycle in 0..5 {
             // Run stably past the window, then crash.
             now += BACKOFF.stable_ms;
-            h.tick(now, &mut r); // observed running: budget reset
+            h.tick(now, &r); // observed running: budget reset
             assert_eq!(h.restarts.restart_count(&key()), 0, "cycle {cycle}");
             h.rt.exit(&key(), 1);
             now += 10;
-            let (_, ops) = h.tick(now, &mut r);
+            let (_, ops) = h.tick(now, &r);
             assert_ne!(h.pod.status.phase, PodPhase::Failed, "cycle {cycle}");
             assert!(
                 !ops.iter().any(|o| matches!(o, Op::Start { .. })),
                 "restart must wait out the backoff, cycle {cycle}: {ops:?}"
             );
             now = h.restarts.backoff_until(&key()).unwrap();
-            let (_, ops) = h.tick(now, &mut r);
+            let (_, ops) = h.tick(now, &r);
             assert!(
                 ops.iter().any(|o| matches!(o, Op::Start { .. })),
                 "cycle {cycle}: {ops:?}"
             );
             assert_eq!(h.restarts.restart_count(&key()), 1, "cycle {cycle}");
-            h.tick(now + 1, &mut r);
+            h.tick(now + 1, &r);
             assert_eq!(h.pod.status.phase, PodPhase::Running, "cycle {cycle}");
             now += 1;
         }
@@ -808,13 +1054,13 @@ mod tests {
             ..cfg()
         };
         let mut h = H::new(pod(None, tcp()), c);
-        let mut r = script(false, &[]);
-        h.tick(0, &mut r);
-        let (out, _) = h.tick(100, &mut r); // 1st failure -> restart
+        let r = script(false, &[]);
+        h.tick(0, &r);
+        let (out, _) = h.tick(100, &r); // 1st failure -> restart
         assert_eq!(out.ops, vec![Op::Stop(key())]);
-        h.tick(1_100, &mut r); // restarted (count 1)
+        h.tick(1_100, &r); // restarted (count 1)
         assert_eq!(h.restarts.restart_count(&key()), 1);
-        let (out, ops) = h.tick(1_200, &mut r); // fails again, budget spent
+        let (out, ops) = h.tick(1_200, &r); // fails again, budget spent
         assert!(out.ops.is_empty());
         assert_eq!(h.pod.status.phase, PodPhase::Failed);
         assert_eq!(ops, vec![Op::Stop(key())]); // plan cleans it up, nothing starts
@@ -823,7 +1069,7 @@ mod tests {
 
     #[test]
     fn exec_probe_fails_explicitly() {
-        let mut runner = NetProbeRunner;
+        let runner = NetProbeRunner;
         let err = runner
             .run(
                 &key(),
@@ -838,7 +1084,7 @@ mod tests {
         // Through the tracker: an exec readiness probe never makes the Pod ready.
         struct Real(NetProbeRunner);
         impl ProbeRunner for Real {
-            fn run(&mut self, k: &ContainerKey, host: IpAddr, p: &Probe, t: u64) -> ProbeResult {
+            fn run(&self, k: &ContainerKey, host: IpAddr, p: &Probe, t: u64) -> ProbeResult {
                 self.0.run(k, host, p, t)
             }
         }
@@ -852,7 +1098,8 @@ mod tests {
         rt.start(&key(), &pod.spec.containers[0], false).unwrap();
         let mut probes = ProbeTracker::new(cfg());
         let mut rs = RestartTracker::new(BACKOFF);
-        let out = probes.tick(NODE, &[pod], &rt.list(), &mut rs, &mut Real(runner), 0);
+        let real: Arc<dyn ProbeRunner> = Arc::new(Real(runner));
+        let out = settled(&mut probes, &[pod], &rt.list(), &mut rs, &real, 0);
         assert_eq!(
             out.status["p"],
             PodStatus {
@@ -887,7 +1134,7 @@ mod tests {
 
     #[test]
     fn tcp_runner_connects_or_fails() {
-        let mut r = NetProbeRunner;
+        let r = NetProbeRunner;
         let port = serve(Some("HTTP/1.0 200 OK\r\n\r\n"));
         assert!(r
             .run(
@@ -913,7 +1160,7 @@ mod tests {
 
     #[test]
     fn http_runner_judges_the_status_line() {
-        let mut r = NetProbeRunner;
+        let r = NetProbeRunner;
         let http = |port| Probe::Http {
             path: "/healthz".into(),
             port,
@@ -939,7 +1186,7 @@ mod tests {
 
     #[test]
     fn http_runner_times_out_on_a_silent_server() {
-        let mut r = NetProbeRunner;
+        let r = NetProbeRunner;
         let port = serve(None);
         let start = std::time::Instant::now();
         let err = r
@@ -991,14 +1238,14 @@ mod tests {
     #[test]
     fn failing_readiness_never_restarts() {
         let mut h = H::new(pod(tcp(), None), cfg());
-        let mut r = script(false, &[]);
-        h.tick(0, &mut r);
+        let r = script(false, &[]);
+        h.tick(0, &r);
         // Many more failures than the liveness threshold (3), over many periods.
         for i in 1..=10u64 {
-            let (out, ops) = h.tick(i * 100, &mut r);
+            let (out, ops) = h.tick(i * 100, &r);
             assert!(out.ops.is_empty() && ops.is_empty(), "tick {i}: {ops:?}");
         }
-        assert_eq!(r.runs, 10);
+        assert_eq!(r.runs(), 10);
         assert_eq!(h.restarts.restart_count(&key()), 0);
         assert_eq!(h.rt.list().len(), 1);
         assert_eq!(
@@ -1022,13 +1269,13 @@ mod tests {
         // Only "a" runs: not Running (Pending stays Pending), not ready.
         rt.start(&ck("p", "a"), &pod.spec.containers[0], false)
             .unwrap();
-        let mut ok = script(true, &[]);
-        let out = probes.tick(
-            NODE,
+        let ok = script(true, &[]);
+        let out = settled(
+            &mut probes,
             std::slice::from_ref(&pod),
             &rt.list(),
             &mut rs,
-            &mut ok,
+            &arc(&ok),
             0,
         );
         assert_eq!(
@@ -1040,16 +1287,17 @@ mod tests {
                 ..Default::default()
             }
         );
-        // Both run; "a" passes, "b" fails (probes run in key order: a, b).
+        // Both run; "a" passes, "b" fails (keyed by container: the probes
+        // run in parallel, so dispatch order says nothing).
         rt.start(&ck("p", "b"), &pod.spec.containers[1], false)
             .unwrap();
-        let mut mixed = script(false, &[true, false]);
-        let out = probes.tick(
-            NODE,
+        let mixed = script_targets(true, &[("a", 80, &[true]), ("b", 80, &[false])]);
+        let out = settled(
+            &mut probes,
             std::slice::from_ref(&pod),
             &rt.list(),
             &mut rs,
-            &mut mixed,
+            &arc(&mixed),
             100,
         );
         assert_eq!(
@@ -1062,12 +1310,12 @@ mod tests {
             }
         );
         // Both pass: ready.
-        let out = probes.tick(
-            NODE,
+        let out = settled(
+            &mut probes,
             std::slice::from_ref(&pod),
             &rt.list(),
             &mut rs,
-            &mut ok,
+            &arc(&ok),
             200,
         );
         assert_eq!(
@@ -1083,7 +1331,7 @@ mod tests {
         rt.exit(&ck("p", "b"), 1);
         let mut pod2 = pod.clone();
         pod2.status.phase = PodPhase::Running;
-        let out = probes.tick(NODE, &[pod2], &rt.list(), &mut rs, &mut ok, 300);
+        let out = settled(&mut probes, &[pod2], &rt.list(), &mut rs, &arc(&ok), 300);
         assert_eq!(
             out.status["p"],
             PodStatus {
@@ -1099,9 +1347,9 @@ mod tests {
         for c in &pod3.spec.containers {
             rt.start(&ck("q", &c.name), c, false).unwrap();
         }
-        let mut bad = script(false, &[]);
+        let bad = script(false, &[]);
         let mut probes = ProbeTracker::new(cfg());
-        let out = probes.tick(NODE, &[pod3], &rt.list(), &mut rs, &mut bad, 0);
+        let out = settled(&mut probes, &[pod3], &rt.list(), &mut rs, &arc(&bad), 0);
         assert!(!out.status["q"].ready);
     }
 
@@ -1118,13 +1366,13 @@ mod tests {
         let mut rt = fake();
         let mut rs = RestartTracker::new(BACKOFF);
         let mut probes = ProbeTracker::new(c);
-        let mut r = script(true, &[]);
+        let r = script(true, &[]);
         for p in &pods {
             rt.start(&ck(&p.metadata.name, "a"), &p.spec.containers[0], false)
                 .unwrap();
         }
         rt.exit(&ck("sick", "a"), 1);
-        let out = probes.tick(NODE, &pods, &rt.list(), &mut rs, &mut r, 0);
+        let out = settled(&mut probes, &pods, &rt.list(), &mut rs, &arc(&r), 0);
         assert_eq!(
             out.status["sick"],
             PodStatus {
@@ -1153,13 +1401,13 @@ mod tests {
         let mut rs = RestartTracker::new(BACKOFF);
         let mut probes = ProbeTracker::new(cfg());
         rt.start(&key(), &old.spec.containers[0], false).unwrap();
-        let mut ok = script(true, &[]);
-        let out = probes.tick(
-            NODE,
+        let ok = script(true, &[]);
+        let out = settled(
+            &mut probes,
             std::slice::from_ref(&old),
             &rt.list(),
             &mut rs,
-            &mut ok,
+            &arc(&ok),
             0,
         );
         assert!(out.status["p"].ready);
@@ -1167,37 +1415,37 @@ mod tests {
         // The wanted spec changes; the runtime still lists the old container.
         let mut new = old.clone();
         new.spec.containers[0].image = "img2".into();
-        let runs = ok.runs;
-        let out = probes.tick(
-            NODE,
+        let runs = ok.runs();
+        let out = settled(
+            &mut probes,
             std::slice::from_ref(&new),
             &rt.list(),
             &mut rs,
-            &mut ok,
+            &arc(&ok),
             1_000,
         );
-        assert_eq!(ok.runs, runs, "no probe against the old-spec container");
+        assert_eq!(ok.runs(), runs, "no probe against the old-spec container");
         assert!(!out.status["p"].ready);
         assert!(probes.is_empty());
         // The new container is not ready until its own probe passes.
         rt.stop(&key()).unwrap();
         rt.start(&key(), &new.spec.containers[0], false).unwrap();
-        let mut bad = script(false, &[]);
-        let out = probes.tick(
-            NODE,
+        let bad = script(false, &[]);
+        let out = settled(
+            &mut probes,
             std::slice::from_ref(&new),
             &rt.list(),
             &mut rs,
-            &mut bad,
+            &arc(&bad),
             2_000,
         );
         assert!(!out.status["p"].ready);
-        let out = probes.tick(
-            NODE,
+        let out = settled(
+            &mut probes,
             std::slice::from_ref(&new),
             &rt.list(),
             &mut rs,
-            &mut ok,
+            &arc(&ok),
             3_000,
         );
         assert!(out.status["p"].ready);
@@ -1211,11 +1459,11 @@ mod tests {
         rt.start(&key(), &p.spec.containers[0], false).unwrap();
         let mut rs = RestartTracker::new(BACKOFF);
         let mut probes = ProbeTracker::new(cfg());
-        let mut r = script(true, &[]);
-        let out = probes.tick(NODE, &[p], &rt.list(), &mut rs, &mut r, 0);
+        let r = script(true, &[]);
+        let out = settled(&mut probes, &[p], &rt.list(), &mut rs, &arc(&r), 0);
         assert!(out.status.is_empty(), "{:?}", out.status);
         assert!(out.ops.is_empty());
-        assert_eq!(r.runs, 0);
+        assert_eq!(r.runs(), 0);
         assert!(probes.is_empty());
     }
 
@@ -1225,14 +1473,14 @@ mod tests {
             liveness_failure_threshold: 1,
             ..cfg()
         };
-        let mut h = H::new(pod(tcp(), tcp()), c);
-        // Readiness passes, then the liveness probe fails (probe order per tick:
-        // readiness, liveness).
-        let mut r = script(true, &[true, true, true, false]);
-        h.tick(0, &mut r); // start
-        h.tick(100, &mut r); // readiness ok, liveness ok
+        let mut h = H::new(pod(tcp(), Some(Probe::Tcp { port: 81 })), c);
+        // Readiness (port 80) always passes; liveness (port 81) passes
+        // once, then fails. Keyed by port: the probes run in parallel.
+        let r = script_targets(true, &[("a", 81, &[true, false])]);
+        h.tick(0, &r); // start
+        h.tick(100, &r); // readiness ok, liveness ok
         assert!(h.pod.status.ready);
-        let (out, _) = h.tick(200, &mut r); // readiness ok, liveness fails
+        let (out, _) = h.tick(200, &r); // readiness ok, liveness fails
         assert_eq!(out.ops, vec![Op::Stop(key())]);
         assert_eq!(
             out.status["p"],
@@ -1254,13 +1502,13 @@ mod tests {
         let mut rs = RestartTracker::new(BACKOFF);
         let mut probes = ProbeTracker::new(cfg());
         rt.start(&key(), &old.spec.containers[0], false).unwrap();
-        let mut ok = script(true, &[]);
-        let out = probes.tick(
-            NODE,
+        let ok = script(true, &[]);
+        let out = settled(
+            &mut probes,
             std::slice::from_ref(&old),
             &rt.list(),
             &mut rs,
-            &mut ok,
+            &arc(&ok),
             0,
         );
         assert!(out.status["p"].ready);
@@ -1269,16 +1517,16 @@ mod tests {
         // old probe is not due yet (period 100), but its state must be gone.
         rt.stop(&key()).unwrap();
         rt.start(&key(), &new.spec.containers[0], false).unwrap();
-        let mut bad = script(false, &[]);
-        let out = probes.tick(
-            NODE,
+        let bad = script(false, &[]);
+        let out = settled(
+            &mut probes,
             std::slice::from_ref(&new),
             &rt.list(),
             &mut rs,
-            &mut bad,
+            &arc(&bad),
             10,
         );
-        assert_eq!(bad.runs, 1, "fresh state: the probe runs at once");
+        assert_eq!(bad.runs(), 1, "fresh state: the probe runs at once");
         assert!(!out.status["p"].ready);
     }
 
@@ -1289,23 +1537,23 @@ mod tests {
             ..cfg()
         };
         let mut h = H::new(pod(None, None), c);
-        let mut r = script(true, &[]);
+        let r = script(true, &[]);
         let mut now = 0;
-        h.tick(now, &mut r);
+        h.tick(now, &r);
         for _ in 1..=2 {
             h.rt.exit(&key(), 1);
             now += 10;
-            h.tick(now, &mut r);
+            h.tick(now, &r);
             now = h.restarts.backoff_until(&key()).unwrap();
-            h.tick(now, &mut r);
+            h.tick(now, &r);
         }
         assert_eq!(h.restarts.restart_count(&key()), 2);
         // A third crash, and the image is fixed before the agent sees it.
         h.rt.exit(&key(), 1);
         h.pod.spec.containers[0].image = "v2".into();
-        h.tick(now + 10, &mut r);
+        h.tick(now + 10, &r);
         assert_ne!(h.pod.status.phase, PodPhase::Failed);
-        h.tick(now + 20, &mut r);
+        h.tick(now + 20, &r);
         assert_eq!(h.pod.status.phase, PodPhase::Running);
         assert_eq!(h.rt.list()[0].spec.image, "v2");
     }
@@ -1313,15 +1561,15 @@ mod tests {
     #[test]
     fn state_follows_the_container_lifecycle() {
         let mut h = H::new(pod(tcp(), tcp()), cfg());
-        let mut r = script(true, &[]);
-        h.tick(0, &mut r);
-        h.tick(100, &mut r);
+        let r = script(true, &[]);
+        h.tick(0, &r);
+        h.tick(100, &r);
         assert_eq!(h.probes.len(), 2);
         assert!(h.pod.status.ready);
         // A crash drops the state, so a restarted container is not ready until
         // its probe passes again.
         h.rt.exit(&key(), 1);
-        h.tick(150, &mut r);
+        h.tick(150, &r);
         assert!(h.probes.is_empty());
         assert!(!h.pod.status.ready);
         // Pod gone: no leak.
@@ -1329,7 +1577,7 @@ mod tests {
         empty.clear();
         let out = h
             .probes
-            .tick(NODE, &empty, &h.rt.list(), &mut h.restarts, &mut r, 200);
+            .tick(NODE, &empty, &h.rt.list(), &mut h.restarts, &arc(&r), 200);
         assert!(out.status.is_empty() && h.probes.is_empty());
     }
 
@@ -1340,9 +1588,9 @@ mod tests {
         rt.start(&key(), &pod.spec.containers[0], false).unwrap();
         let mut probes = ProbeTracker::new(cfg());
         let mut rs = RestartTracker::new(BACKOFF);
-        let mut r = script(true, &[]);
-        let out = probes.tick(NODE, &[pod], &rt.list(), &mut rs, &mut r, 0);
-        assert_eq!(r.hosts, vec!["10.244.0.2".parse::<IpAddr>().unwrap()]);
+        let r = script(true, &[]);
+        let out = settled(&mut probes, &[pod], &rt.list(), &mut rs, &arc(&r), 0);
+        assert_eq!(r.hosts(), vec!["10.244.0.2".parse::<IpAddr>().unwrap()]);
         assert_eq!(out.status["p"].pod_ip.as_deref(), Some("10.244.0.2"));
         assert!(out.status["p"].ready);
     }
@@ -1355,9 +1603,9 @@ mod tests {
         rt.start(&key(), &pod.spec.containers[0], true).unwrap();
         let mut probes = ProbeTracker::new(cfg());
         let mut rs = RestartTracker::new(BACKOFF);
-        let mut r = script(true, &[]);
-        let out = probes.tick(NODE, &[pod], &rt.list(), &mut rs, &mut r, 0);
-        assert_eq!(r.hosts, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        let r = script(true, &[]);
+        let out = settled(&mut probes, &[pod], &rt.list(), &mut rs, &arc(&r), 0);
+        assert_eq!(r.hosts(), vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
         assert_eq!(out.status["p"].pod_ip, None);
         assert!(out.status["p"].ready);
     }
@@ -1376,9 +1624,9 @@ mod tests {
         }];
         let mut probes = ProbeTracker::new(cfg());
         let mut rs = RestartTracker::new(BACKOFF);
-        let mut r = script(true, &[]);
-        let out = probes.tick(NODE, &[pod], &running, &mut rs, &mut r, 0);
-        assert_eq!(r.hosts, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        let r = script(true, &[]);
+        let out = settled(&mut probes, &[pod], &running, &mut rs, &arc(&r), 0);
+        assert_eq!(r.hosts(), vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
         assert_eq!(out.status["p"].pod_ip, None);
         assert!(out.status["p"].ready);
     }
@@ -1390,12 +1638,12 @@ mod tests {
             ..cfg()
         };
         let mut h = H::new(pod(tcp(), None), c);
-        let mut r = script(true, &[]);
-        h.tick(0, &mut r); // start
-        h.tick(100, &mut r); // running + ready, with a Pod IP
+        let r = script(true, &[]);
+        h.tick(0, &r); // start
+        h.tick(100, &r); // running + ready, with a Pod IP
         assert_eq!(h.pod.status.pod_ip.as_deref(), Some("10.244.0.2"));
         h.rt.exit(&key(), 1);
-        h.tick(200, &mut r); // budget spent: Failed, address released
+        h.tick(200, &r); // budget spent: Failed, address released
         assert_eq!(h.pod.status.phase, PodPhase::Failed);
         assert_eq!(h.pod.status.pod_ip, None);
     }
@@ -1407,13 +1655,13 @@ mod tests {
         rt.start(&key(), &pod.spec.containers[0], false).unwrap();
         let mut probes = ProbeTracker::new(cfg());
         let mut rs = RestartTracker::new(BACKOFF);
-        let mut r = script(true, &[]);
-        let out = probes.tick(
-            NODE,
+        let r = script(true, &[]);
+        let out = settled(
+            &mut probes,
             std::slice::from_ref(&pod),
             &rt.list(),
             &mut rs,
-            &mut r,
+            &arc(&r),
             0,
         );
         assert!(out.status["p"].ready);
@@ -1421,10 +1669,266 @@ mod tests {
         // Flip the mode: the old-mode container no longer counts as live,
         // its probe state is dropped and nothing is probed.
         pod.spec.host_network = true;
-        let out = probes.tick(NODE, &[pod], &rt.list(), &mut rs, &mut r, 1_000);
-        assert_eq!(r.runs, 1);
+        let out = settled(&mut probes, &[pod], &rt.list(), &mut rs, &arc(&r), 1_000);
+        assert_eq!(r.runs(), 1);
         assert!(probes.is_empty());
         assert!(!out.status["p"].ready);
         assert_eq!(out.status["p"].pod_ip, None);
+    }
+
+    /// A runner whose first `block_first` calls wait until released (with a
+    /// timeout so a broken test cannot hang the suite), then succeed.
+    /// Later calls succeed at once. Counts started calls.
+    struct Gate {
+        state: Arc<(std::sync::Mutex<GateInner>, std::sync::Condvar)>,
+    }
+
+    #[derive(Default)]
+    struct GateInner {
+        started: usize,
+        released: bool,
+    }
+
+    impl Gate {
+        fn new() -> Self {
+            Gate {
+                state: Arc::new((
+                    std::sync::Mutex::new(GateInner::default()),
+                    std::sync::Condvar::new(),
+                )),
+            }
+        }
+
+        fn started(&self) -> usize {
+            self.state.0.lock().unwrap().started
+        }
+
+        fn release(&self) {
+            let (lock, cvar) = &*self.state;
+            lock.lock().unwrap().released = true;
+            cvar.notify_all();
+        }
+
+        fn wait_started(&self, n: usize) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while self.started() < n {
+                assert!(std::time::Instant::now() < deadline, "probe never started");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    impl ProbeRunner for Gate {
+        fn run(&self, _k: &ContainerKey, _h: IpAddr, _p: &Probe, _t: u64) -> ProbeResult {
+            let (lock, cvar) = &*self.state;
+            let mut inner = lock.lock().unwrap();
+            inner.started += 1;
+            // Only the first call blocks; it stands in for a probe that
+            // runs far past the tick budget (up to its timeout).
+            if inner.started == 1 {
+                let (guard, _) = cvar
+                    .wait_timeout_while(inner, Duration::from_secs(30), |i| !i.released)
+                    .unwrap();
+                inner = guard;
+                if !inner.released {
+                    return Err("gate never released".into());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn wait_idle(probes: &ProbeTracker) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while probes.probes_running() > 0 {
+            assert!(std::time::Instant::now() < deadline, "probe worker stuck");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_blocking_probe_does_not_delay_the_tick_and_lands_on_a_later_one() {
+        let pod = pod(tcp(), None);
+        let mut rt = fake();
+        rt.start(&key(), &pod.spec.containers[0], false).unwrap();
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let gate = Arc::new(Gate::new());
+        let runner: Arc<dyn ProbeRunner> = gate.clone();
+        // The probe blocks far past any tick budget; tick must return
+        // promptly anyway (on the synchronous implementation this call
+        // would not return until the gate is released).
+        let start = std::time::Instant::now();
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &runner,
+            0,
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "tick blocked on the probe"
+        );
+        assert!(!out.status["p"].ready, "no result yet, not ready");
+        gate.wait_started(1);
+        assert_eq!(probes.probes_running(), 1);
+        // A tick while it runs neither blocks nor re-dispatches it.
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &runner,
+            10,
+        );
+        assert!(!out.status["p"].ready);
+        assert_eq!(gate.started(), 1, "in-flight probe is not dispatched twice");
+        gate.release();
+        wait_idle(&probes);
+        // The result is applied on the next tick, without a new dispatch
+        // (the period runs from the first dispatch).
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &runner,
+            20,
+        );
+        assert!(out.status["p"].ready);
+        assert_eq!(gate.started(), 1);
+    }
+
+    #[test]
+    fn a_stale_result_after_delete_and_recreate_is_dropped() {
+        let pod = pod(tcp(), None);
+        let mut rt = fake();
+        rt.start(&key(), &pod.spec.containers[0], false).unwrap();
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let gate = Arc::new(Gate::new());
+        let runner: Arc<dyn ProbeRunner> = gate.clone();
+        // Dispatch a readiness probe that blocks, then delete the Pod and
+        // recreate the same container (same spec) while it runs.
+        probes.tick(
+            NODE,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &runner,
+            0,
+        );
+        gate.wait_started(1);
+        rt.stop(&key()).unwrap();
+        let out = probes.tick(NODE, &[], &rt.list(), &mut rs, &runner, 10);
+        assert!(out.status.is_empty() && probes.is_empty());
+        rt.start(&key(), &pod.spec.containers[0], false).unwrap();
+        gate.release();
+        wait_idle(&probes);
+        // The old incarnation's success must not make the new container
+        // ready; instead its own probe is dispatched at once (fresh state).
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &runner,
+            20,
+        );
+        assert!(
+            !out.status["p"].ready,
+            "stale result applied to the new incarnation"
+        );
+        wait_idle(&probes);
+        assert_eq!(gate.started(), 2, "the new incarnation probes for itself");
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &runner,
+            30,
+        );
+        assert!(out.status["p"].ready);
+    }
+
+    #[test]
+    fn the_concurrency_bound_skips_instead_of_queueing() {
+        let c = ProbeConfig {
+            max_concurrent_probes: 1,
+            ..cfg()
+        };
+        let p1 = multi_pod("p1", NODE, vec![ctr("a", tcp())]);
+        let p2 = multi_pod("p2", NODE, vec![ctr("a", tcp())]);
+        let pods = [p1, p2];
+        let mut rt = fake();
+        for p in &pods {
+            rt.start(&ck(&p.metadata.name, "a"), &p.spec.containers[0], false)
+                .unwrap();
+        }
+        let mut probes = ProbeTracker::new(c);
+        let mut rs = RestartTracker::new(BACKOFF);
+        let gate = Arc::new(Gate::new());
+        let runner: Arc<dyn ProbeRunner> = gate.clone();
+        // Both probes are due; the bound admits one, the other is skipped
+        // this round (not queued behind the blocked one).
+        probes.tick(NODE, &pods, &rt.list(), &mut rs, &runner, 0);
+        gate.wait_started(1);
+        assert_eq!(probes.probes_running(), 1);
+        let out = probes.tick(NODE, &pods, &rt.list(), &mut rs, &runner, 10);
+        assert_eq!(gate.started(), 1, "bound reached: no second dispatch");
+        assert!(!out.status["p1"].ready && !out.status["p2"].ready);
+        gate.release();
+        wait_idle(&probes);
+        // Next tick collects the first result and retries the skipped
+        // probe, which now runs and lands a tick later.
+        let out = probes.tick(NODE, &pods, &rt.list(), &mut rs, &runner, 20);
+        assert!(out.status["p1"].ready && !out.status["p2"].ready);
+        wait_idle(&probes);
+        assert_eq!(gate.started(), 2);
+        let out = probes.tick(NODE, &pods, &rt.list(), &mut rs, &runner, 30);
+        assert!(out.status["p1"].ready && out.status["p2"].ready);
+    }
+
+    #[test]
+    fn a_panicking_runner_counts_as_a_failure_and_does_not_stick() {
+        struct PanicOnce(std::sync::atomic::AtomicBool);
+        impl ProbeRunner for PanicOnce {
+            fn run(&self, _k: &ContainerKey, _h: IpAddr, _p: &Probe, _t: u64) -> ProbeResult {
+                if self.0.swap(false, Ordering::SeqCst) {
+                    panic!("scripted probe panic");
+                }
+                Ok(())
+            }
+        }
+        let pod = pod(tcp(), None);
+        let mut rt = fake();
+        rt.start(&key(), &pod.spec.containers[0], false).unwrap();
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let runner: Arc<dyn ProbeRunner> =
+            Arc::new(PanicOnce(std::sync::atomic::AtomicBool::new(true)));
+        let out = settled(
+            &mut probes,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &runner,
+            0,
+        );
+        assert!(!out.status["p"].ready, "panic is a failed probe");
+        assert_eq!(probes.probes_running(), 0);
+        // Not stuck in flight: the next period dispatches again.
+        let out = settled(
+            &mut probes,
+            std::slice::from_ref(&pod),
+            &rt.list(),
+            &mut rs,
+            &runner,
+            100,
+        );
+        assert!(out.status["p"].ready);
     }
 }
