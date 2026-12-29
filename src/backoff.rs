@@ -19,8 +19,11 @@ pub struct BackoffConfig {
     pub base_ms: u64,
     /// The delay never grows beyond this.
     pub cap_ms: u64,
-    /// A run that lasted at least this long before exiting is "stable": the
-    /// delay schedule starts over (the next exit waits `base_ms` again).
+    /// A run that lasts at least this long is "stable" (10 minutes by
+    /// default): the delay schedule starts over (the next exit waits
+    /// `base_ms` again) and the restart count resets to zero, so a Pod that
+    /// crashes rarely over a long lifetime does not exhaust its restart
+    /// budget (see `ProbeConfig::max_restarts`).
     pub stable_ms: u64,
 }
 
@@ -78,9 +81,10 @@ impl Entry {
 /// - it is dropped when the key is no longer wanted (Pod deleted, rebound,
 ///   finished, container removed from the spec) or the wanted spec changed, so
 ///   a recreated Pod or an edited spec begins with no delay and a zero count;
-/// - the restart count therefore lives as long as the key is continuously
-///   wanted with the same spec, and is not reset by a stable run (only the
-///   delay schedule is).
+/// - the restart count lives as long as the key is continuously wanted with
+///   the same spec, except that a run lasting at least
+///   [`BackoffConfig::stable_ms`] resets it to zero (the delay schedule
+///   resets at the same point).
 // shortcut: keyed by Pod name like `ContainerKey`, so a Pod deleted and
 // recreated with the same name and spec between two ticks keeps its entry;
 // add a UID to ObjectMeta when that matters.
@@ -149,8 +153,29 @@ impl RestartTracker {
                 self.entries
                     .entry(key.clone())
                     .or_insert_with(|| Entry::new(w, now_ms));
+                self.reset_if_stable(key, now_ms);
             } else if exited {
                 self.note_exit(key, w, now_ms);
+            }
+        }
+    }
+
+    /// If the current run of `key` has lasted at least
+    /// [`BackoffConfig::stable_ms`], reset its restart count (and delay
+    /// streak) to zero: a sustained stable run earns a fresh restart
+    /// budget. A no-op for an unknown key, a run still inside the window,
+    /// or a key whose exit was already accounted for (that exit applied
+    /// the same reset in `note_exit` if the run was stable). The caller
+    /// must only call this for a container it has just observed running,
+    /// or exited with its exit not yet accounted for, so the elapsed time
+    /// really is one continuous run.
+    pub(crate) fn reset_if_stable(&mut self, key: &ContainerKey, now_ms: u64) {
+        if let Some(e) = self.entries.get_mut(key) {
+            if e.backoff_until.is_none()
+                && now_ms.saturating_sub(e.started_at) >= self.cfg.stable_ms
+            {
+                e.restarts = 0;
+                e.streak = 0;
             }
         }
     }
@@ -165,12 +190,18 @@ impl RestartTracker {
             None => (now_ms, 0), // unknown run: treat as a fresh crash
         };
         let ran = now_ms.saturating_sub(started_at);
-        let streak = if ran >= self.cfg.stable_ms { 0 } else { streak };
+        let stable = ran >= self.cfg.stable_ms;
+        let streak = if stable { 0 } else { streak };
         let delay = self.delay_for(streak);
         let e = self
             .entries
             .entry(key.clone())
             .or_insert_with(|| Entry::new(want, started_at));
+        if stable {
+            // The run that just ended was stable, so it earns a fresh
+            // restart budget; the restart this exit leads to counts as 1.
+            e.restarts = 0;
+        }
         e.streak = streak.saturating_add(1);
         e.restart_pending = true;
         e.backoff_until = Some(now_ms.saturating_add(delay));
@@ -414,8 +445,41 @@ mod tests {
         h.tick(until);
         h.tick(until + 200);
         assert_eq!(h.tracker.restart_count(&k), 2);
-        // A stable run resets the delay, not the count.
+        // A stable run resets the count as well as the delay.
         h.tick(until + CFG.stable_ms * 2);
+        assert_eq!(h.tracker.restart_count(&k), 0);
+    }
+
+    /// Restarts spaced by stable runs never accumulate: each stable run
+    /// resets the count to zero, so the restart after it counts as 1 again
+    /// however many such cycles came before. Fails if the reset is removed
+    /// (the count would grow by one per cycle).
+    #[test]
+    fn stable_runs_reset_the_restart_count() {
+        let k = key("p", "a");
+        let mut h = Harness::new(vec![pod("p", vec![c("a", "img")])]);
+        let mut now = 0;
+        h.tick(now);
+        for cycle in 0..10 {
+            // Run stably past the window, then crash.
+            now += CFG.stable_ms;
+            h.tick(now); // observed running: budget reset
+            assert_eq!(h.tracker.restart_count(&k), 0, "cycle {cycle}");
+            h.rt.exit(&k, 1);
+            now += 10;
+            h.tick(now);
+            // Stable run: the delay is back to base, too.
+            assert_eq!(h.tracker.backoff_until(&k), Some(now + CFG.base_ms));
+            now = h.tracker.backoff_until(&k).unwrap();
+            assert!(is_start(&h.tick(now)));
+            assert_eq!(h.tracker.restart_count(&k), 1, "cycle {cycle}");
+        }
+        // A crash inside the window still accumulates on top of that 1.
+        h.rt.exit(&k, 1);
+        now += 10;
+        h.tick(now);
+        now = h.tracker.backoff_until(&k).unwrap();
+        assert!(is_start(&h.tick(now)));
         assert_eq!(h.tracker.restart_count(&k), 2);
     }
 

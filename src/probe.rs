@@ -70,11 +70,9 @@ pub struct ProbeConfig {
     /// Consecutive liveness failures that request a restart.
     pub liveness_failure_threshold: u32,
     /// Restart budget: a container that needs another restart after this many
-    /// restarts makes the Pod `Failed`.
-    // shortcut: the count is never reset by a long stable run (see
-    // `RestartTracker`), so a Pod that crashes rarely still becomes `Failed` at
-    // its `max_restarts + 1`th lifetime restart; revisit with a time-decayed
-    // budget when that bites.
+    /// restarts makes the Pod `Failed`. The count resets to zero after a
+    /// continuous run of at least `BackoffConfig::stable_ms` (10 minutes by
+    /// default), so only crashes inside that window spend the budget.
     pub max_restarts: u32,
 }
 
@@ -253,6 +251,19 @@ impl ProbeTracker {
                 s.spec == w.container && s.host_network == w.host_network && live(k)
             })
         });
+
+        // A container observed running (or exited, with the exit not yet
+        // accounted for) after a stable run earns a fresh restart budget
+        // before the budget checks below; the probe tick runs before
+        // `plan_with_backoff` would observe the same state.
+        for (key, w) in &want {
+            let observed = running.iter().any(|r| {
+                &r.key == key && r.spec == w.container && r.host_network == w.host_network
+            });
+            if observed {
+                restarts.reset_if_stable(key, now_ms);
+            }
+        }
 
         let mut restart_keys: Vec<ContainerKey> = Vec::new();
         for (key, w) in &want {
@@ -745,6 +756,48 @@ mod tests {
         }
         assert!(h.rt.list().is_empty());
         assert_eq!(h.restarts.restart_count(&key()), 0); // entry dropped with the Pod
+    }
+
+    /// Crashes spaced by stable runs never exhaust the budget: with
+    /// `max_restarts = 2`, five such crashes (more than the budget) each
+    /// restart and the Pod never becomes `Failed`. The same number of
+    /// crashes inside the stability window does fail the Pod (see
+    /// `exhausted_restart_budget_fails_the_pod_and_stops_restarts`), so this
+    /// pair also fails if the reset were unconditional.
+    #[test]
+    fn crashes_spaced_by_stable_runs_never_fail_the_pod() {
+        let c = ProbeConfig {
+            max_restarts: 2,
+            ..cfg()
+        };
+        let mut h = H::new(pod(None, None), c);
+        let mut r = script(true, &[]);
+        let mut now = 0;
+        h.tick(now, &mut r);
+        for cycle in 0..5 {
+            // Run stably past the window, then crash.
+            now += BACKOFF.stable_ms;
+            h.tick(now, &mut r); // observed running: budget reset
+            assert_eq!(h.restarts.restart_count(&key()), 0, "cycle {cycle}");
+            h.rt.exit(&key(), 1);
+            now += 10;
+            let (_, ops) = h.tick(now, &mut r);
+            assert_ne!(h.pod.status.phase, PodPhase::Failed, "cycle {cycle}");
+            assert!(
+                !ops.iter().any(|o| matches!(o, Op::Start { .. })),
+                "restart must wait out the backoff, cycle {cycle}: {ops:?}"
+            );
+            now = h.restarts.backoff_until(&key()).unwrap();
+            let (_, ops) = h.tick(now, &mut r);
+            assert!(
+                ops.iter().any(|o| matches!(o, Op::Start { .. })),
+                "cycle {cycle}: {ops:?}"
+            );
+            assert_eq!(h.restarts.restart_count(&key()), 1, "cycle {cycle}");
+            h.tick(now + 1, &mut r);
+            assert_eq!(h.pod.status.phase, PodPhase::Running, "cycle {cycle}");
+            now += 1;
+        }
     }
 
     #[test]
