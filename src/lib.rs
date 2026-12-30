@@ -18,7 +18,8 @@ pub use lease::LeaseRenewer;
 pub use logseg::{Caps, LogError, PodLogs, SegmentWriter};
 pub use net::PodNetwork;
 pub use probe::{
-    NetProbeRunner, ProbeConfig, ProbeOutcome, ProbeResult, ProbeRunner, ProbeTracker,
+    ExecExecutor, ExecProbeRunner, NetProbeRunner, ProbeConfig, ProbeOutcome, ProbeResult,
+    ProbeRunner, ProbeTracker,
 };
 pub use sync::{
     apply, plan, plan_fenced, ContainerKey, ContainerRuntime, ContainerState, ContainerStats,

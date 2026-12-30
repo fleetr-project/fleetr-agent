@@ -41,10 +41,13 @@
 //!   stays in its phase until the rest finish. A liveness failure under
 //!   `Never` also fails the Pod instead of restarting the container.
 //!
-//! An `Exec` probe always fails (see [`NetProbeRunner`]): a Pod with an `Exec`
-//! readiness probe is never ready, and one with an `Exec` liveness probe is
-//! restarted until its budget is spent and it is `Failed`, although
-//! `fleetr-api` validation still accepts `Exec` probes.
+//! An `Exec` probe runs through the [`ExecExecutor`] injected into
+//! [`ExecProbeRunner`]: exit code 0 passes, a non-zero exit, a timeout or an
+//! executor error fails with the reason preserved. With no executor
+//! configured (plain [`NetProbeRunner`], or
+//! [`ExecProbeRunner::without_executor`]) an `Exec` probe fails explicitly
+//! instead of silently succeeding, so such a Pod is never ready and a
+//! liveness probe restarts it until its budget is spent.
 //!
 //! Wiring note: the caller must store the returned status (notably the
 //! terminal `Failed`/`Succeeded`) in the Pods it passes to
@@ -126,9 +129,90 @@ pub trait ProbeRunner: Send + Sync {
     fn run(&self, key: &ContainerKey, host: IpAddr, probe: &Probe, timeout_ms: u64) -> ProbeResult;
 }
 
+/// Executes an `Exec` probe command inside a container: the seam between
+/// this crate and the runtime's namespace-entry exec (fleetr-runtime#61),
+/// injected so this crate gains no fleetr-runtime dependency. The fleetr
+/// binary wiring the real runtime exec in is a follow-up.
+///
+/// `Ok` carries the command's exit code; `Err` carries the reason the
+/// command could not run to completion (timeout, container not running,
+/// namespace entry refused, ...), preserved in the probe failure.
+/// Implementations must bound the command by `timeout_ms` and be safe to
+/// call concurrently from several threads.
+pub trait ExecExecutor: Send + Sync {
+    fn exec(&self, key: &ContainerKey, command: &[String], timeout_ms: u64) -> Result<i32, String>;
+}
+
+impl<F> ExecExecutor for F
+where
+    F: Fn(&ContainerKey, &[String], u64) -> Result<i32, String> + Send + Sync,
+{
+    fn exec(&self, key: &ContainerKey, command: &[String], timeout_ms: u64) -> Result<i32, String> {
+        self(key, command, timeout_ms)
+    }
+}
+
+/// [`NetProbeRunner`] plus an injected [`ExecExecutor`] for `Exec` probes:
+/// `Tcp`/`Http` behave exactly as [`NetProbeRunner`], an `Exec` probe runs
+/// its command through the executor keyed by [`ContainerKey`], bounded by
+/// the probe timeout. Exit code 0 passes; a non-zero exit, a timeout or an
+/// executor error fails with the reason preserved. With no executor
+/// ([`ExecProbeRunner::without_executor`]) an `Exec` probe fails explicitly
+/// rather than silently succeeding.
+#[derive(Clone, Default)]
+pub struct ExecProbeRunner {
+    exec: Option<Arc<dyn ExecExecutor>>,
+}
+
+impl std::fmt::Debug for ExecProbeRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecProbeRunner")
+            .field("exec", &self.exec.as_ref().map(|_| "<executor>"))
+            .finish()
+    }
+}
+
+impl ExecProbeRunner {
+    pub fn new(exec: Arc<dyn ExecExecutor>) -> Self {
+        ExecProbeRunner { exec: Some(exec) }
+    }
+
+    /// No executor: `Exec` probes fail explicitly (same as
+    /// [`NetProbeRunner`]), `Tcp`/`Http` still run.
+    pub fn without_executor() -> Self {
+        ExecProbeRunner { exec: None }
+    }
+}
+
+impl ProbeRunner for ExecProbeRunner {
+    fn run(&self, key: &ContainerKey, host: IpAddr, probe: &Probe, timeout_ms: u64) -> ProbeResult {
+        match probe {
+            Probe::Exec { command } => {
+                let Some(exec) = &self.exec else {
+                    return Err(NO_EXECUTOR.into());
+                };
+                if command.is_empty() {
+                    return Err("exec: empty command".into());
+                }
+                match exec.exec(key, command, timeout_ms.max(1)) {
+                    Ok(0) => Ok(()),
+                    Ok(code) => Err(format!("exec: exit code {code}")),
+                    Err(reason) => Err(format!("exec: {reason}")),
+                }
+            }
+            Probe::Tcp { .. } | Probe::Http { .. } => {
+                NetProbeRunner.run(key, host, probe, timeout_ms)
+            }
+        }
+    }
+}
+
+/// Failure reason for an `Exec` probe with no executor configured.
+const NO_EXECUTOR: &str = "unsupported: no exec executor configured";
+
 /// Std-only runner: `Tcp` connects, `Http` sends a `GET` and accepts a 2xx or
-/// 3xx status line (no TLS, no redirect following). `Exec` needs runtime exec
-/// support that does not exist yet, so it fails explicitly.
+/// 3xx status line (no TLS, no redirect following). `Exec` fails explicitly:
+/// use [`ExecProbeRunner`] with an injected [`ExecExecutor`] to run it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NetProbeRunner;
 
@@ -171,7 +255,7 @@ impl ProbeRunner for NetProbeRunner {
                     Err(format!("status {code}"))
                 }
             }
-            Probe::Exec { .. } => Err("unsupported: exec probes need runtime exec support".into()),
+            Probe::Exec { .. } => Err(NO_EXECUTOR.into()),
         }
     }
 }
@@ -1270,6 +1354,149 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    /// Fake [`ExecExecutor`]: records every call, replays one scripted
+    /// result. Shared interior because probes run on worker threads.
+    #[derive(Clone, Default)]
+    struct FakeExec {
+        inner: Arc<std::sync::Mutex<FakeExecInner>>,
+    }
+
+    #[derive(Default)]
+    struct FakeExecInner {
+        calls: Vec<(ContainerKey, Vec<String>, u64)>,
+        result: Option<Result<i32, String>>,
+    }
+
+    impl FakeExec {
+        fn returning(result: Result<i32, String>) -> Self {
+            let fake = FakeExec::default();
+            fake.inner.lock().unwrap().result = Some(result);
+            fake
+        }
+
+        fn calls(&self) -> Vec<(ContainerKey, Vec<String>, u64)> {
+            self.inner.lock().unwrap().calls.clone()
+        }
+    }
+
+    impl ExecExecutor for FakeExec {
+        fn exec(
+            &self,
+            key: &ContainerKey,
+            command: &[String],
+            timeout_ms: u64,
+        ) -> Result<i32, String> {
+            let mut inner = self.inner.lock().unwrap();
+            inner
+                .calls
+                .push((key.clone(), command.to_vec(), timeout_ms));
+            inner.result.clone().unwrap_or(Ok(0))
+        }
+    }
+
+    fn exec_probe() -> Probe {
+        Probe::Exec {
+            command: vec!["/bin/check".into(), "--ready".into()],
+        }
+    }
+
+    /// fleetr-agent#47: with an executor injected, an `Exec` probe runs
+    /// through it (key, command and timeout passed through) and exit 0
+    /// passes, so the Pod becomes ready. Fails on the old implementation,
+    /// where `Exec` always failed.
+    #[test]
+    fn exec_probe_runs_through_injected_executor() {
+        let exec_fake = FakeExec::returning(Ok(0));
+        let runner = ExecProbeRunner::new(Arc::new(exec_fake.clone()));
+        assert!(runner
+            .run(&key(), IpAddr::V4(Ipv4Addr::LOCALHOST), &exec_probe(), 50)
+            .is_ok());
+        assert_eq!(
+            exec_fake.calls(),
+            vec![(
+                key(),
+                vec!["/bin/check".to_string(), "--ready".to_string()],
+                50
+            )]
+        );
+        // Through the tracker: a passing exec readiness probe makes the
+        // Pod ready (cfg timeout is 50 ms, which the executor must see).
+        let pod = pod(Some(exec_probe()), None);
+        let mut rt = fake();
+        rt.start(&key(), &pod.spec.containers[0], false).unwrap();
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let runner: Arc<dyn ProbeRunner> = Arc::new(runner);
+        let out = settled(&mut probes, &[pod], &rt.list(), &mut rs, &runner, 0);
+        assert_eq!(out.status["p"].phase, PodPhase::Running);
+        assert!(out.status["p"].ready, "{:?}", out.status["p"]);
+        assert_eq!(exec_fake.calls().len(), 2);
+        assert_eq!(exec_fake.calls()[1].2, 50);
+    }
+
+    /// fleetr-agent#47: non-zero exit, executor error and timeout all fail
+    /// the probe, with distinct preserved reasons.
+    #[test]
+    fn exec_probe_failures_keep_distinct_reasons() {
+        let run = |result: Result<i32, String>| {
+            ExecProbeRunner::new(Arc::new(FakeExec::returning(result)))
+                .run(&key(), IpAddr::V4(Ipv4Addr::LOCALHOST), &exec_probe(), 50)
+                .unwrap_err()
+        };
+        let exit = run(Ok(3));
+        assert!(exit.contains("exit code 3"), "{exit}");
+        let error = run(Err("container not running".into()));
+        assert!(error.contains("container not running"), "{error}");
+        let timeout = run(Err("timeout after 50ms".into()));
+        assert!(timeout.contains("timeout"), "{timeout}");
+        assert_ne!(exit, error);
+        assert_ne!(exit, timeout);
+        assert_ne!(error, timeout);
+    }
+
+    /// fleetr-agent#47: no executor configured still fails explicitly
+    /// (never silently succeeds), and an empty command never reaches the
+    /// executor.
+    #[test]
+    fn exec_probe_without_executor_fails_explicitly() {
+        let err = ExecProbeRunner::without_executor()
+            .run(&key(), IpAddr::V4(Ipv4Addr::LOCALHOST), &exec_probe(), 50)
+            .unwrap_err();
+        assert!(err.contains("unsupported"), "{err}");
+        let fake = FakeExec::returning(Ok(0));
+        let err = ExecProbeRunner::new(Arc::new(fake.clone()))
+            .run(
+                &key(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                &Probe::Exec { command: vec![] },
+                50,
+            )
+            .unwrap_err();
+        assert!(err.contains("empty command"), "{err}");
+        assert!(fake.calls().is_empty());
+    }
+
+    /// fleetr-agent#47: `Tcp`/`Http` delegate to [`NetProbeRunner`]
+    /// unchanged and never touch the executor.
+    #[test]
+    fn exec_runner_delegates_net_probes() {
+        let fake = FakeExec::returning(Ok(0));
+        let runner = ExecProbeRunner::new(Arc::new(fake.clone()));
+        let closed = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert!(runner
+            .run(
+                &key(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                &Probe::Tcp { port: closed },
+                500,
+            )
+            .is_err());
+        assert!(fake.calls().is_empty());
     }
 
     /// Accept connections and answer with `reply` (None: accept and stay silent).
