@@ -10,3 +10,6 @@ fleetr-api = { git = "https://github.com/fleetr-project/fleetr-api", branch = "m
 # `statvfs` for the disk free-space/inode sample (fleetr-agent#39);
 # general-purpose, already used by fleetr-runtime.
 libc = "0.2"
+
+[dev-dependencies]
+fleetr-sim = { git = "https://github.com/fleetr-project/fleetr-sim", branch = "main" }
