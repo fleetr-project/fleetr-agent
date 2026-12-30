@@ -8,7 +8,9 @@
 //! Timing caveat: an exit is noticed when the agent next lists the runtime, so
 //! all times are tick-granular (the agent ticks every 200 ms).
 
-use crate::sync::{plan, wanted, ContainerKey, ContainerState, Op, RunningContainer, Wanted};
+use crate::sync::{
+    plan, same_container_spec, wanted, ContainerKey, ContainerState, Op, RunningContainer, Wanted,
+};
 use fleetr_api::types::{Container, Pod, RestartPolicy};
 use std::collections::BTreeMap;
 
@@ -141,7 +143,7 @@ impl RestartTracker {
         // changed.
         self.entries.retain(|k, e| {
             want.get(k).is_some_and(|w| {
-                e.spec == w.container
+                same_container_spec(&e.spec, &w.container)
                     && e.host_network == w.host_network
                     && e.restart_policy == w.restart_policy
             })
@@ -149,7 +151,9 @@ impl RestartTracker {
 
         for (key, w) in want {
             let same = |r: &RunningContainer| {
-                r.key.matches(key) && r.spec == w.container && r.host_network == w.host_network
+                r.key.matches(key)
+                    && same_container_spec(&r.spec, &w.container)
+                    && r.host_network == w.host_network
             };
             let live = running
                 .iter()
