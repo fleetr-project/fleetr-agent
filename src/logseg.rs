@@ -1142,6 +1142,7 @@ mod tests {
         let mut rt = FakeRuntime::default();
         let k = ContainerKey {
             pod: "p".into(),
+            uid: String::new(),
             container: "c".into(),
         };
         let spec = Container {
@@ -1175,6 +1176,7 @@ mod tests {
         ] {
             let k = ContainerKey {
                 pod: pod.into(),
+                uid: String::new(),
                 container: container.into(),
             };
             assert!(
@@ -1187,6 +1189,7 @@ mod tests {
     fn started(rt: &mut FakeRuntime, pod: &str) -> ContainerKey {
         let k = ContainerKey {
             pod: pod.into(),
+            uid: String::new(),
             container: "c".into(),
         };
         let spec = Container {

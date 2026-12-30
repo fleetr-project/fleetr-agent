@@ -10,15 +10,31 @@ use fleetr_api::types::{Container, Pod, PodPhase, RestartPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
-/// Identifies one container on this Node: the Pod name plus the container
-/// name inside the Pod.
-// shortcut: keyed by Pod name, not a Pod UID, so a Pod deleted and recreated
-// with the same name and spec between two ticks keeps its old container;
-// add a UID to ObjectMeta when that matters.
+/// Identifies one container on this Node: the Pod name, the Pod's
+/// server-assigned `uid` (its incarnation, see `ObjectMeta::uid` in
+/// fleetr-api) and the container name inside the Pod. An empty `uid`
+/// means unknown: a container adopted from a runtime listing that
+/// carries no uid. Wanted keys always carry the Pod object's
+/// `metadata.uid` (empty only for a Pod that was never stored).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ContainerKey {
     pub pod: String,
+    pub uid: String,
     pub container: String,
+}
+
+impl ContainerKey {
+    /// Whether a container the runtime reports under `self` is the
+    /// wanted container `wanted`: same Pod and container names, and
+    /// either the same uid or an unknown (empty) reported uid, which
+    /// is adopted by name. A reported non-empty uid different from
+    /// the wanted uid is a previous incarnation of the Pod and never
+    /// matches, however identical the spec.
+    pub(crate) fn matches(&self, wanted: &ContainerKey) -> bool {
+        self.pod == wanted.pod
+            && self.container == wanted.container
+            && (self.uid.is_empty() || self.uid == wanted.uid)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +219,7 @@ pub(crate) fn wanted(node: &str, pods: &[Pod]) -> BTreeMap<ContainerKey, Wanted>
             p.spec.containers.iter().map(move |c| {
                 let key = ContainerKey {
                     pod: p.metadata.name.clone(),
+                    uid: p.metadata.uid.clone(),
                     container: c.name.clone(),
                 };
                 (
@@ -239,6 +256,14 @@ pub(crate) fn wanted(node: &str, pods: &[Pod]) -> BTreeMap<ContainerKey, Wanted>
 /// but stops are still emitted and `host_network` starts (which need no
 /// slice) go ahead.
 ///
+/// Incarnation: a reported container whose key carries a non-empty uid
+/// different from the wanted Pod's uid is a previous incarnation of a
+/// Pod deleted and recreated under the same name; it is stopped and a
+/// fresh container started, even when the spec is identical and even
+/// when the old container exited terminally. A reported container with
+/// an empty uid (adopted from a listing without uids) matches by Pod
+/// and container name and is kept as before.
+///
 /// The Pod's `restartPolicy` decides what an exit means: an exit the
 /// policy restarts (`Always`, or `OnFailure` with a non-zero code) is
 /// stopped and started again; a terminal exit (`Never`, or `OnFailure`
@@ -259,12 +284,12 @@ pub fn plan(
 
     let keep = |r: &RunningContainer| {
         r.state == ContainerState::Running
-            && want
-                .get(&r.key)
+            && wanted_for(&want, &r.key)
                 .is_some_and(|w| r.spec == w.container && r.host_network == w.host_network)
     };
 
-    let terminal = |r: &RunningContainer| want.get(&r.key).is_some_and(|w| w.is_terminal_exit(r));
+    let terminal =
+        |r: &RunningContainer| wanted_for(&want, &r.key).is_some_and(|w| w.is_terminal_exit(r));
     let mut stops: Vec<&RunningContainer> = running
         .iter()
         .filter(|r| !keep(r) && !terminal(r))
@@ -279,7 +304,7 @@ pub fn plan(
         }
         if !running
             .iter()
-            .any(|r| &r.key == key && (keep(r) || w.is_terminal_exit(r)))
+            .any(|r| r.key.matches(key) && (keep(r) || w.is_terminal_exit(r)))
         {
             ops.push(Op::Start {
                 key: key.clone(),
@@ -289,6 +314,27 @@ pub fn plan(
         }
     }
     ops
+}
+
+/// The wanted entry a reported container belongs to, if any: the exact
+/// key, or — for a reported container with an unknown (empty) uid — the
+/// wanted key with the same Pod and container names (adoption). A
+/// reported non-empty uid that is not wanted is a previous incarnation
+/// and belongs to nothing.
+fn wanted_for<'a>(
+    want: &'a BTreeMap<ContainerKey, Wanted>,
+    reported: &ContainerKey,
+) -> Option<&'a Wanted> {
+    if let Some(w) = want.get(reported) {
+        return Some(w);
+    }
+    if reported.uid.is_empty() {
+        return want
+            .iter()
+            .find(|(k, _)| reported.matches(k))
+            .map(|(_, w)| w);
+    }
+    None
 }
 
 /// The plan while the Node lease cannot be proven fresh (see
@@ -400,10 +446,14 @@ pub mod fake {
                     "pod network slice/bridge not ready: no slice from ensure_network".into(),
                 )
             })?;
+            // Siblings are containers of the same Pod incarnation
+            // (same name and uid); a previous incarnation still
+            // listed holds its address as used, never shared.
+            let sibling = |c: &RunningContainer| c.key.pod == key.pod && c.key.uid == key.uid;
             if let Some(ip) = self
                 .containers
                 .values()
-                .filter(|c| c.key.pod == key.pod)
+                .filter(|c| sibling(c))
                 .find_map(|c| c.pod_ip)
             {
                 return Ok(ip);
@@ -411,7 +461,7 @@ pub mod fake {
             let used: Vec<Ipv4Addr> = self
                 .containers
                 .values()
-                .filter(|c| c.key.pod != key.pod)
+                .filter(|c| !sibling(c))
                 .filter_map(|c| c.pod_ip)
                 .collect();
             (u32::from(network.slice)..=u32::from(network.broadcast()))
@@ -568,10 +618,21 @@ mod tests {
     }
 
     fn key(p: &str, c: &str) -> ContainerKey {
+        key_uid(p, "", c)
+    }
+
+    fn key_uid(p: &str, uid: &str, c: &str) -> ContainerKey {
         ContainerKey {
             pod: p.into(),
+            uid: uid.into(),
             container: c.into(),
         }
+    }
+
+    fn pod_uid(name: &str, uid: &str, containers: Vec<Container>) -> Pod {
+        let mut p = pod(name, Some(NODE), containers);
+        p.metadata.uid = uid.into();
+        p
     }
 
     /// Plan + apply once, assert no failures, and assert the result is a
@@ -1047,6 +1108,68 @@ mod tests {
         assert!(
             matches!(&err, RuntimeError::Other(m) if m.contains("10.244.0.0/30")),
             "{err:?}"
+        );
+    }
+
+    /// fleetr-agent#45: a Pod deleted and recreated with the same name
+    /// and spec between ticks is a new incarnation (new uid): the old
+    /// container is stopped and a fresh one started, not kept. This
+    /// fails if matching ignores the uid.
+    #[test]
+    fn recreated_pod_with_new_uid_replaces_its_container() {
+        let mut rt = fake();
+        let old = vec![pod_uid("p", "Pod/p@1", vec![c("a", "img")])];
+        sync(&mut rt, &old);
+        let new = vec![pod_uid("p", "Pod/p@2", vec![c("a", "img")])];
+        let ops = sync(&mut rt, &new);
+        assert_eq!(
+            ops,
+            vec![
+                Op::Stop(key_uid("p", "Pod/p@1", "a")),
+                Op::Start {
+                    key: key_uid("p", "Pod/p@2", "a"),
+                    spec: c("a", "img"),
+                    host_network: false,
+                },
+            ]
+        );
+        assert_eq!(rt.list()[0].key, key_uid("p", "Pod/p@2", "a"));
+    }
+
+    /// fleetr-agent#45: a reported container with an unknown (empty)
+    /// uid is adopted by Pod and container name: kept while running,
+    /// and left in place after a terminal exit, exactly as before uids
+    /// existed. A previous incarnation's terminal exit, by contrast,
+    /// is not kept for the recreated Pod.
+    #[test]
+    fn empty_uid_container_is_adopted_and_old_uid_terminal_exit_is_not() {
+        let mut pods = vec![pod_uid("p", "Pod/p@2", vec![c("a", "img")])];
+        pods[0].spec.restart_policy = RestartPolicy::Never;
+
+        let adopted = vec![rc(key("p", "a"), c("a", "img"), ContainerState::Running)];
+        assert_eq!(plan(NODE, &pods, &adopted, true), vec![]);
+        let adopted_exit = vec![rc(
+            key("p", "a"),
+            c("a", "img"),
+            ContainerState::Exited { code: 0 },
+        )];
+        assert_eq!(plan(NODE, &pods, &adopted_exit, true), vec![]);
+
+        let old_exit = vec![rc(
+            key_uid("p", "Pod/p@1", "a"),
+            c("a", "img"),
+            ContainerState::Exited { code: 0 },
+        )];
+        assert_eq!(
+            plan(NODE, &pods, &old_exit, true),
+            vec![
+                Op::Stop(key_uid("p", "Pod/p@1", "a")),
+                Op::Start {
+                    key: key_uid("p", "Pod/p@2", "a"),
+                    spec: c("a", "img"),
+                    host_network: false,
+                },
+            ]
         );
     }
 }
