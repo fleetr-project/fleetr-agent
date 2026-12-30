@@ -56,11 +56,13 @@
 //! Probes dial the Pod IP the runtime reports for the Pod's containers.
 //! `host_network` Pods (and containers adopted from before Pod networking
 //! existed, which report no Pod IP) are probed on `127.0.0.1` instead.
-// shortcut: a same-spec container deleted and recreated entirely between
-// two ticks, reporting the same Pod IP, is indistinguishable from the old
-// incarnation (RunningContainer carries no incarnation id), so a probe
-// result dispatched before the recreate can still land on it; revisit if
-// the runtime listing grows an incarnation id.
+// shortcut: a same-spec container restarted under the same Pod uid
+// entirely between two ticks, reporting the same Pod IP, is
+// indistinguishable from the previous run, so a probe result dispatched
+// before the restart can still land on it. A recreated Pod (new uid)
+// is distinguished by ContainerKey and its probe state is dropped;
+// revisit the same-uid case if the runtime listing grows a per-run
+// incarnation id.
 
 use crate::backoff::RestartTracker;
 use crate::sync::{wanted, ContainerKey, ContainerState, Op, RunningContainer};
@@ -302,7 +304,7 @@ impl ProbeTracker {
         // network mode.
         let live_entry = |k: &ContainerKey| {
             running.iter().find(|r| {
-                &r.key == k
+                r.key.matches(k)
                     && r.state == ContainerState::Running
                     && want
                         .get(k)
@@ -355,7 +357,7 @@ impl ProbeTracker {
         // `plan_with_backoff` would observe the same state.
         for (key, w) in &want {
             let observed = running.iter().any(|r| {
-                &r.key == key && r.spec == w.container && r.host_network == w.host_network
+                r.key.matches(key) && r.spec == w.container && r.host_network == w.host_network
             });
             if observed {
                 restarts.reset_if_stable(key, now_ms);
@@ -432,7 +434,11 @@ impl ProbeTracker {
                 restarts.request_restart(&key, &want[&key], now_ms);
                 self.states.remove(&(key.clone(), Kind::Liveness));
                 self.states.remove(&(key.clone(), Kind::Readiness));
-                ops.push(Op::Stop(key));
+                // Stop the container as the runtime reports it: an
+                // adopted container carries an empty uid, and stopping
+                // it under the wanted uid would not find it.
+                let stop_key = live_entry(&key).map_or_else(|| key.clone(), |r| r.key.clone());
+                ops.push(Op::Stop(stop_key));
             }
         }
         // Exited containers whose restart budget is spent, and terminal
@@ -440,7 +446,7 @@ impl ProbeTracker {
         for (key, w) in &want {
             let exit_code = running.iter().find_map(|r| match r.state {
                 ContainerState::Exited { code }
-                    if &r.key == key
+                    if r.key.matches(key)
                         && r.spec == w.container
                         && r.host_network == w.host_network =>
                 {
@@ -474,6 +480,7 @@ impl ProbeTracker {
                 && pod.spec.containers.iter().all(|c| {
                     running.iter().any(|r| {
                         r.key.pod == *name
+                            && (r.key.uid.is_empty() || r.key.uid == pod.metadata.uid)
                             && r.key.container == c.name
                             && r.state == ContainerState::Exited { code: 0 }
                             && r.spec == *c
@@ -483,6 +490,7 @@ impl ProbeTracker {
             let all_live = pod.spec.containers.iter().all(|c| {
                 live(&ContainerKey {
                     pod: name.clone(),
+                    uid: pod.metadata.uid.clone(),
                     container: c.name.clone(),
                 })
             });
@@ -494,7 +502,10 @@ impl ProbeTracker {
                 running
                     .iter()
                     .filter(|r| {
-                        &r.key.pod == name && r.state == ContainerState::Running && !r.host_network
+                        &r.key.pod == name
+                            && (r.key.uid.is_empty() || r.key.uid == pod.metadata.uid)
+                            && r.state == ContainerState::Running
+                            && !r.host_network
                     })
                     .find_map(|r| r.pod_ip)
                     .map(|ip| ip.to_string())
@@ -506,6 +517,7 @@ impl ProbeTracker {
                         .get(&(
                             ContainerKey {
                                 pod: name.clone(),
+                                uid: pod.metadata.uid.clone(),
                                 container: c.name.clone(),
                             },
                             Kind::Readiness,
@@ -782,6 +794,7 @@ mod tests {
     fn key() -> ContainerKey {
         ContainerKey {
             pod: "p".into(),
+            uid: String::new(),
             container: "a".into(),
         }
     }
@@ -1010,6 +1023,7 @@ mod tests {
         assert_eq!(h.pod.status.phase, PodPhase::Running);
         let b = ContainerKey {
             pod: "p".into(),
+            uid: String::new(),
             container: "b".into(),
         };
         h.rt.exit(&key(), 0);
@@ -1378,6 +1392,7 @@ mod tests {
     fn ck(pod: &str, c: &str) -> ContainerKey {
         ContainerKey {
             pod: pod.into(),
+            uid: String::new(),
             container: c.into(),
         }
     }
@@ -2095,5 +2110,72 @@ mod tests {
             100,
         );
         assert!(out.status["p"].ready);
+    }
+
+    /// fleetr-agent#45: probe state and status follow the Pod uid. A
+    /// previous incarnation's running container is not probed and
+    /// does not make the recreated Pod Running; an adopted container
+    /// with an unknown (empty) uid is probed and does. Likewise a
+    /// previous incarnation's exit 0 does not succeed the new Pod,
+    /// while an adopted empty-uid exit 0 does. These fail if matching
+    /// is by Pod name alone.
+    #[test]
+    fn probe_matching_follows_the_pod_uid() {
+        let reported = |uid: &str, spec: Container, state: ContainerState| RunningContainer {
+            key: ContainerKey {
+                pod: "p".into(),
+                uid: uid.into(),
+                container: "a".into(),
+            },
+            spec,
+            state,
+            pod_ip: Some("10.244.0.2".parse().unwrap()),
+            host_network: false,
+        };
+
+        for (uid, probed) in [("Pod/p@1", false), ("", true), ("Pod/p@2", true)] {
+            let mut p = pod(tcp(), None);
+            p.metadata.uid = "Pod/p@2".into();
+            let running = vec![reported(
+                uid,
+                p.spec.containers[0].clone(),
+                ContainerState::Running,
+            )];
+            let mut probes = ProbeTracker::new(cfg());
+            let mut rs = RestartTracker::new(BACKOFF);
+            let runner = script(true, &[]);
+            let out = settled(&mut probes, &[p], &running, &mut rs, &arc(&runner), 0);
+            if probed {
+                assert_eq!(out.status["p"].phase, PodPhase::Running, "uid {uid:?}");
+                assert!(out.status["p"].ready, "uid {uid:?}");
+                assert!(runner.runs() >= 1, "uid {uid:?}");
+            } else {
+                assert_eq!(out.status["p"].phase, PodPhase::Pending, "uid {uid:?}");
+                assert!(!out.status["p"].ready, "uid {uid:?}");
+                assert_eq!(runner.runs(), 0, "uid {uid:?}");
+                assert!(probes.is_empty(), "uid {uid:?}");
+            }
+        }
+
+        for (uid, succeeded) in [("Pod/p@1", false), ("", true)] {
+            let mut p = pod(None, None);
+            p.metadata.uid = "Pod/p@2".into();
+            p.spec.restart_policy = RestartPolicy::Never;
+            let running = vec![reported(
+                uid,
+                p.spec.containers[0].clone(),
+                ContainerState::Exited { code: 0 },
+            )];
+            let mut probes = ProbeTracker::new(cfg());
+            let mut rs = RestartTracker::new(BACKOFF);
+            let runner = script(true, &[]);
+            let out = settled(&mut probes, &[p], &running, &mut rs, &arc(&runner), 0);
+            let want = if succeeded {
+                PodPhase::Succeeded
+            } else {
+                PodPhase::Pending
+            };
+            assert_eq!(out.status["p"].phase, want, "uid {uid:?}");
+        }
     }
 }

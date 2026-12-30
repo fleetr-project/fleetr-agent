@@ -87,9 +87,12 @@ impl Entry {
 ///   the same spec, except that a run lasting at least
 ///   [`BackoffConfig::stable_ms`] resets it to zero (the delay schedule
 ///   resets at the same point).
-// shortcut: keyed by Pod name like `ContainerKey`, so a Pod deleted and
-// recreated with the same name and spec between two ticks keeps its entry;
-// add a UID to ObjectMeta when that matters.
+///
+/// Keys carry the Pod uid, so a Pod deleted and recreated under the same
+/// name and spec gets a fresh entry: no inherited delay or restart
+/// count, and the old incarnation's entry is pruned as unwanted. A
+/// reported container with an unknown (empty) uid is adopted under the
+/// wanted key, so its exit still arms backoff for that Pod.
 #[derive(Debug, Default)]
 pub struct RestartTracker {
     cfg: BackoffConfig,
@@ -146,7 +149,7 @@ impl RestartTracker {
 
         for (key, w) in want {
             let same = |r: &RunningContainer| {
-                &r.key == key && r.spec == w.container && r.host_network == w.host_network
+                r.key.matches(key) && r.spec == w.container && r.host_network == w.host_network
             };
             let live = running
                 .iter()
@@ -323,10 +326,21 @@ mod tests {
     }
 
     fn key(p: &str, c: &str) -> ContainerKey {
+        key_uid(p, "", c)
+    }
+
+    fn key_uid(p: &str, uid: &str, c: &str) -> ContainerKey {
         ContainerKey {
             pod: p.into(),
+            uid: uid.into(),
             container: c.into(),
         }
+    }
+
+    fn pod_uid(name: &str, uid: &str, containers: Vec<Container>) -> Pod {
+        let mut p = pod(name, containers);
+        p.metadata.uid = uid.into();
+        p
     }
 
     struct Harness {
@@ -682,5 +696,67 @@ mod tests {
         assert_eq!(h.tracker.restart_count(&k), 0);
         assert_eq!(h.tracker.backoff_until(&k), None);
         assert_eq!(h.rt.list()[0].pod_ip, None);
+    }
+
+    /// fleetr-agent#45: backoff and the restart count do not carry
+    /// across Pod uids. The old incarnation crashes and is in backoff;
+    /// the recreated Pod (same name and spec, new uid) starts at once
+    /// with a zero count, and its first crash waits only the base
+    /// delay. This fails if entries ignore the uid.
+    #[test]
+    fn backoff_does_not_carry_across_uids() {
+        let old_key = key_uid("p", "Pod/p@1", "a");
+        let new_key = key_uid("p", "Pod/p@2", "a");
+        let mut h = Harness::new(vec![pod_uid("p", "Pod/p@1", vec![c("a", "img")])]);
+        assert!(is_start(&h.tick(0)));
+        h.rt.exit(&old_key, 1);
+        assert_eq!(h.tick(10), vec![Op::Stop(old_key.clone())]);
+        assert_eq!(h.tracker.backoff_until(&old_key), Some(1_010));
+
+        // Recreated between ticks: no inherited delay or count, and
+        // the old entry is pruned.
+        h.pods = vec![pod_uid("p", "Pod/p@2", vec![c("a", "img")])];
+        let ops = h.tick(20);
+        assert_eq!(
+            ops,
+            vec![Op::Start {
+                key: new_key.clone(),
+                spec: c("a", "img"),
+                host_network: false,
+            }]
+        );
+        assert!(h.running(&new_key));
+        assert_eq!(h.tracker.restart_count(&new_key), 0);
+        assert_eq!(h.tracker.backoff_until(&old_key), None);
+        assert_eq!(h.tracker.len(), 1);
+
+        // Its first crash waits the base delay, not the doubled one
+        // the old incarnation had earned.
+        h.rt.exit(&new_key, 1);
+        assert_eq!(h.tick(30), vec![Op::Stop(new_key.clone())]);
+        assert_eq!(h.tracker.backoff_until(&new_key), Some(30 + CFG.base_ms));
+    }
+
+    /// fleetr-agent#45: an adopted container with an unknown (empty)
+    /// uid still arms backoff under the wanted (uid-carrying) key, so
+    /// adoption does not turn into a crash loop without delay. This
+    /// fails if observation requires an exact uid match.
+    #[test]
+    fn adopted_empty_uid_exit_arms_backoff_under_wanted_key() {
+        let pods = vec![pod_uid("p", "Pod/p@2", vec![c("a", "img")])];
+        let mut tracker = RestartTracker::new(CFG);
+        let exited = vec![RunningContainer {
+            key: key("p", "a"),
+            spec: c("a", "img"),
+            state: ContainerState::Exited { code: 1 },
+            pod_ip: None,
+            host_network: false,
+        }];
+        let ops = plan_with_backoff(NODE, &pods, &exited, &mut tracker, 100, true);
+        assert_eq!(ops, vec![Op::Stop(key("p", "a"))]);
+        assert_eq!(
+            tracker.backoff_until(&key_uid("p", "Pod/p@2", "a")),
+            Some(100 + CFG.base_ms)
+        );
     }
 }
