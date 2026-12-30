@@ -537,6 +537,7 @@ mod tests {
             state: ContainerState::Exited { code: 1 },
             pod_ip: None,
             host_network: false,
+            incarnation: 0,
         }];
         plan_with_backoff(NODE, &pods, &exited, &mut tracker, 0, true);
         // Backoff over; the Start is emitted but "fails" (runtime still empty).
@@ -614,6 +615,7 @@ mod tests {
             state: ContainerState::Exited { code: 2 },
             pod_ip: None,
             host_network: false,
+            incarnation: 0,
         }];
         // Seen again while still in backoff (Stop failed earlier): Stop is
         // re-planned, the delay is not extended.
@@ -751,6 +753,7 @@ mod tests {
             state: ContainerState::Exited { code: 1 },
             pod_ip: None,
             host_network: false,
+            incarnation: 0,
         }];
         let ops = plan_with_backoff(NODE, &pods, &exited, &mut tracker, 100, true);
         assert_eq!(ops, vec![Op::Stop(key("p", "a"))]);

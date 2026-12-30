@@ -46,7 +46,13 @@ pub enum ContainerState {
 /// A container as the runtime reports it, with the spec it was started from.
 /// `pod_ip` is the Pod's address in the Node slice, shared by every
 /// container of the Pod; it is `None` for `host_network` Pods and for
-/// containers adopted from before Pod networking existed.
+/// containers adopted from before Pod networking existed. `incarnation`
+/// identifies one run of the container: the caller fills a fresh non-zero
+/// value on every start, so a same-spec restart under the same Pod uid is
+/// distinguishable from the previous run. `0` means unknown (for example a
+/// container adopted from a previous agent process, or a listing that
+/// cannot report one yet); consumers must then behave as if the field did
+/// not exist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningContainer {
     pub key: ContainerKey,
@@ -54,6 +60,7 @@ pub struct RunningContainer {
     pub state: ContainerState,
     pub pod_ip: Option<Ipv4Addr>,
     pub host_network: bool,
+    pub incarnation: u64,
 }
 
 /// One wanted container: its spec plus the Pod's network mode and restart
@@ -543,6 +550,7 @@ pub mod fake {
                     state: ContainerState::Running,
                     pod_ip,
                     host_network,
+                    incarnation: 0,
                 },
             );
             let line = format!("started {}\n", spec.image);
@@ -651,6 +659,7 @@ mod tests {
             state,
             pod_ip: None,
             host_network: false,
+            incarnation: 0,
         }
     }
 
@@ -908,6 +917,7 @@ mod tests {
             state: ContainerState::Running,
             pod_ip: None,
             host_network: false,
+            incarnation: 0,
         }];
         let failed = apply(&mut rt, plan(NODE, &pods, &stale, true));
         assert_eq!(

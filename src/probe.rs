@@ -59,13 +59,13 @@
 //! Probes dial the Pod IP the runtime reports for the Pod's containers.
 //! `host_network` Pods (and containers adopted from before Pod networking
 //! existed, which report no Pod IP) are probed on `127.0.0.1` instead.
-// shortcut: a same-spec container restarted under the same Pod uid
-// entirely between two ticks, reporting the same Pod IP, is
-// indistinguishable from the previous run, so a probe result dispatched
-// before the restart can still land on it. A recreated Pod (new uid)
-// is distinguished by ContainerKey and its probe state is dropped;
-// revisit the same-uid case if the runtime listing grows a per-run
-// incarnation id.
+// shortcut: probe state is keyed by the runtime-reported per-run
+// incarnation id (RunningContainer::incarnation), so a same-spec
+// container restarted under the same Pod uid between two ticks drops
+// the previous run's state and any result dispatched for it. The
+// remaining caller obligation is to fill a fresh incarnation per start
+// in the fleetr runtime listing; until it does, incarnation 0 (unknown)
+// keeps the old behaviour and such a restart stays indistinguishable.
 
 use crate::backoff::RestartTracker;
 use crate::sync::{wanted, ContainerKey, ContainerState, Op, RunningContainer};
@@ -287,7 +287,13 @@ struct State {
     /// recreated container, so the state (and any in-flight result for it)
     /// is dropped.
     host: IpAddr,
-    /// Incarnation id, unique per state creation. A worker result carries
+    /// Runtime-reported per-run incarnation id of the container this
+    /// state belongs to (0 = unknown). A different non-zero incarnation
+    /// under the same key is a restarted container: the state is dropped.
+    /// An unknown (0) report never drops state, so listings that cannot
+    /// report one behave exactly as before the field existed.
+    incarnation: u64,
+    /// Internal id, unique per state creation. A worker result carries
     /// the generation it was dispatched for and is dropped when it no
     /// longer matches, so a result never lands on a recreated container.
     generation: u64,
@@ -416,6 +422,13 @@ impl ProbeTracker {
                 s.spec == w.container
                     && s.host_network == w.host_network
                     && host_of(k) == Some(s.host)
+                    // A restarted run reports a fresh incarnation: drop
+                    // the old run's counters, and with them (via the
+                    // generation check below) any result dispatched for
+                    // it. Incarnation 0 is unknown and never drops.
+                    && live_entry(k).is_some_and(|e| {
+                        e.incarnation == 0 || e.incarnation == s.incarnation
+                    })
             })
         });
 
@@ -454,6 +467,7 @@ impl ProbeTracker {
             let Some(host) = host_of(key) else {
                 continue;
             };
+            let incarnation = live_entry(key).map_or(0, |e| e.incarnation);
             for (kind, probe) in [
                 (Kind::Readiness, &spec.readiness),
                 (Kind::Liveness, &spec.liveness),
@@ -469,6 +483,7 @@ impl ProbeTracker {
                             spec: spec.clone(),
                             host_network: w.host_network,
                             host,
+                            incarnation,
                             generation,
                             next_due_ms: now_ms,
                             successes: 0,
@@ -2010,6 +2025,7 @@ mod tests {
             state: ContainerState::Running,
             pod_ip: None,
             host_network: false,
+            incarnation: 0,
         }];
         let mut probes = ProbeTracker::new(cfg());
         let mut rs = RestartTracker::new(BACKOFF);
@@ -2261,6 +2277,136 @@ mod tests {
         assert!(out.status["p"].ready);
     }
 
+    /// The one container of `pod` as the runtime reports it, running with
+    /// the wanted spec and Pod IP, under run `incarnation`.
+    fn reported(pod: &Pod, incarnation: u64) -> Vec<RunningContainer> {
+        vec![RunningContainer {
+            key: key(),
+            spec: pod.spec.containers[0].clone(),
+            state: ContainerState::Running,
+            pod_ip: Some("10.244.0.2".parse().unwrap()),
+            host_network: false,
+            incarnation,
+        }]
+    }
+
+    /// fleetr-agent#49: liveness failures counted against one run do not
+    /// count against the next run of the same container (same Pod uid,
+    /// spec and Pod IP, fresh incarnation): the threshold state resets,
+    /// so the new run needs its own consecutive failures before a Stop.
+    /// Incarnation 0 -> 0 (unknown) keeps counting as before. Both fail
+    /// if probe state is keyed by ContainerKey alone.
+    #[test]
+    fn liveness_failures_do_not_carry_across_incarnations() {
+        let c = ProbeConfig {
+            liveness_failure_threshold: 2,
+            ..cfg()
+        };
+        for (first, second, stop_at_second) in [(1, 2, false), (0, 0, true)] {
+            let p = pod(None, tcp());
+            let mut probes = ProbeTracker::new(c);
+            let mut rs = RestartTracker::new(BACKOFF);
+            let r = script(false, &[]);
+            let out = settled(
+                &mut probes,
+                std::slice::from_ref(&p),
+                &reported(&p, first),
+                &mut rs,
+                &arc(&r),
+                0,
+            );
+            assert!(out.ops.is_empty(), "inc {first}: first failure");
+            let out = settled(
+                &mut probes,
+                std::slice::from_ref(&p),
+                &reported(&p, second),
+                &mut rs,
+                &arc(&r),
+                100,
+            );
+            if stop_at_second {
+                assert_eq!(out.ops, vec![Op::Stop(key())], "inc {first}->{second}");
+            } else {
+                assert!(
+                    out.ops.is_empty(),
+                    "inc {first}->{second}: old run's failure counted: {:?}",
+                    out.ops
+                );
+                // The new run's own second consecutive failure does stop it.
+                let out = settled(
+                    &mut probes,
+                    std::slice::from_ref(&p),
+                    &reported(&p, second),
+                    &mut rs,
+                    &arc(&r),
+                    200,
+                );
+                assert_eq!(out.ops, vec![Op::Stop(key())], "inc {second} own failures");
+            }
+        }
+    }
+
+    /// fleetr-agent#49: a probe dispatched for incarnation 1 that is
+    /// still in flight when the container restarts as incarnation 2
+    /// (same uid, spec and Pod IP) must not land on the new run; the new
+    /// run probes for itself. Fails if the in-flight result is applied
+    /// by ContainerKey alone.
+    #[test]
+    fn an_in_flight_result_does_not_land_on_the_next_incarnation() {
+        let p = pod(tcp(), None);
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let gate = Arc::new(Gate::new());
+        let runner: Arc<dyn ProbeRunner> = gate.clone();
+        probes.tick(
+            NODE,
+            std::slice::from_ref(&p),
+            &reported(&p, 1),
+            &mut rs,
+            &runner,
+            0,
+        );
+        gate.wait_started(1);
+        // Restarted between ticks: only the incarnation changed. The new
+        // run gets fresh state, but cannot dispatch while the old probe
+        // is still in flight for the same key.
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&p),
+            &reported(&p, 2),
+            &mut rs,
+            &runner,
+            10,
+        );
+        assert!(!out.status["p"].ready);
+        assert_eq!(gate.started(), 1, "old probe still in flight, no dispatch");
+        gate.release();
+        wait_idle(&probes);
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&p),
+            &reported(&p, 2),
+            &mut rs,
+            &runner,
+            20,
+        );
+        assert!(
+            !out.status["p"].ready,
+            "incarnation 1 result applied to incarnation 2"
+        );
+        wait_idle(&probes);
+        assert_eq!(gate.started(), 2, "the new incarnation probes for itself");
+        let out = probes.tick(
+            NODE,
+            std::slice::from_ref(&p),
+            &reported(&p, 2),
+            &mut rs,
+            &runner,
+            30,
+        );
+        assert!(out.status["p"].ready);
+    }
+
     #[test]
     fn the_concurrency_bound_skips_instead_of_queueing() {
         let c = ProbeConfig {
@@ -2358,6 +2504,7 @@ mod tests {
             state,
             pod_ip: Some("10.244.0.2".parse().unwrap()),
             host_network: false,
+            incarnation: 0,
         };
 
         for (uid, probed) in [("Pod/p@1", false), ("", true), ("Pod/p@2", true)] {
