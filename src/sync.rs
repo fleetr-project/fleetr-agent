@@ -6,7 +6,7 @@
 //! simply planned again next time.
 
 use crate::net::PodNetwork;
-use fleetr_api::types::{Container, Pod, PodPhase, RestartPolicy};
+use fleetr_api::types::{Container, Pod, PodPhase, Probe, RestartPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -35,6 +35,53 @@ impl ContainerKey {
             && self.container == wanted.container
             && (self.uid.is_empty() || self.uid == wanted.uid)
     }
+}
+
+/// The same container spec with every probe timing field cleared.
+fn without_probe_timing(spec: &Container) -> Container {
+    let mut spec = spec.clone();
+    for probe in [&mut spec.readiness, &mut spec.liveness]
+        .into_iter()
+        .flatten()
+    {
+        match probe {
+            Probe::Tcp {
+                period_ms,
+                timeout_ms,
+                success_threshold,
+                failure_threshold,
+                ..
+            }
+            | Probe::Http {
+                period_ms,
+                timeout_ms,
+                success_threshold,
+                failure_threshold,
+                ..
+            }
+            | Probe::Exec {
+                period_ms,
+                timeout_ms,
+                success_threshold,
+                failure_threshold,
+                ..
+            } => {
+                *period_ms = None;
+                *timeout_ms = None;
+                *success_threshold = None;
+                *failure_threshold = None;
+            }
+        }
+    }
+    spec
+}
+
+/// Whether two specs describe the same container run: identical, or
+/// differing only in probe timing fields. A timing-only change takes
+/// effect on the next tick without restarting the container or dropping its probe state
+/// (the counts belong to the incarnation, not the timing).
+pub(crate) fn same_container_spec(a: &Container, b: &Container) -> bool {
+    a == b || without_probe_timing(a) == without_probe_timing(b)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,11 +130,15 @@ impl Wanted {
     /// wanted set and the container is stopped like any other.
     pub(crate) fn is_terminal_exit(&self, r: &RunningContainer) -> bool {
         matches!(r.state, ContainerState::Exited { code } if !self.restart_policy.restarts_on_exit(code))
-            && r.spec == self.container
+            && same_container_spec(&r.spec, &self.container)
             && r.host_network == self.host_network
     }
 }
 
+// `Container` grew past clippy's variant-size threshold when the Probe
+// type gained per-probe timing fields (fleetr-api#125); an `Op` is a
+// short-lived plan entry, so boxing the spec would only churn callers.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     /// Stop the container and remove it from the runtime.
@@ -291,8 +342,9 @@ pub fn plan(
 
     let keep = |r: &RunningContainer| {
         r.state == ContainerState::Running
-            && wanted_for(&want, &r.key)
-                .is_some_and(|w| r.spec == w.container && r.host_network == w.host_network)
+            && wanted_for(&want, &r.key).is_some_and(|w| {
+                same_container_spec(&r.spec, &w.container) && r.host_network == w.host_network
+            })
     };
 
     let terminal =
@@ -858,6 +910,32 @@ mod tests {
         sync(&mut rt, &pods);
         rt.exit(&key("p", "a"), 0);
         assert_eq!(plan(NODE, &pods, &rt.list(), true).len(), 2);
+    }
+
+    /// fleetr-agent#51: changing only probe timing fields does not
+    /// restart the container (the new timing applies to the running
+    /// incarnation); a probe target change still does.
+    #[test]
+    fn probe_timing_change_does_not_restart_the_container() {
+        let probe = |port, period_ms| {
+            Some(Probe::Tcp {
+                port,
+                period_ms,
+                timeout_ms: None,
+                success_threshold: None,
+                failure_threshold: None,
+            })
+        };
+        let mut a = c("a", "img");
+        a.readiness = probe(80, None);
+        let mut pods = vec![pod("p", Some(NODE), vec![a])];
+        let mut rt = fake();
+        sync(&mut rt, &pods);
+        pods[0].spec.containers[0].readiness = probe(80, Some(500));
+        assert_eq!(plan(NODE, &pods, &rt.list(), true), vec![]);
+        pods[0].spec.containers[0].readiness = probe(81, Some(500));
+        let ops = plan(NODE, &pods, &rt.list(), true);
+        assert_eq!(ops.len(), 2, "target change restarts: {ops:?}");
     }
 
     #[test]

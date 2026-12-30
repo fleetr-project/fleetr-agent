@@ -68,7 +68,9 @@
 // keeps the old behaviour and such a restart stays indistinguishable.
 
 use crate::backoff::RestartTracker;
-use crate::sync::{wanted, ContainerKey, ContainerState, Op, RunningContainer};
+use crate::sync::{
+    same_container_spec, wanted, ContainerKey, ContainerState, Op, RunningContainer,
+};
 use fleetr_api::types::{Container, Pod, PodPhase, PodStatus, Probe, RestartPolicy};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -78,8 +80,11 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Probe timing and thresholds. The schema has no per-probe fields yet, so
-/// these apply to every probe (a `fleetr-api` follow-up).
+/// Default probe timing and thresholds. A probe's own
+/// `period_ms`/`timeout_ms`/`success_threshold`/`failure_threshold`
+/// fields (fleetr-api#125) override these per probe; a `None` field
+/// falls back to the value here. `max_restarts` and
+/// `max_concurrent_probes` stay global.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeConfig {
     /// Time between two runs of one probe. The first run is immediate.
@@ -114,6 +119,57 @@ impl Default for ProbeConfig {
             max_restarts: 5,
             max_concurrent_probes: 32,
         }
+    }
+}
+
+/// The timing one probe actually runs with: its own fields where set,
+/// the [`ProbeConfig`] defaults where `None`. The failure-threshold
+/// default depends on the kind (readiness vs liveness).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EffectiveProbe {
+    period_ms: u64,
+    timeout_ms: u64,
+    success_threshold: u32,
+    failure_threshold: u32,
+}
+
+fn effective_probe(cfg: &ProbeConfig, kind: Kind, probe: &Probe) -> EffectiveProbe {
+    let (period_ms, timeout_ms, success_threshold, failure_threshold) = match probe {
+        Probe::Tcp {
+            period_ms,
+            timeout_ms,
+            success_threshold,
+            failure_threshold,
+            ..
+        }
+        | Probe::Http {
+            period_ms,
+            timeout_ms,
+            success_threshold,
+            failure_threshold,
+            ..
+        }
+        | Probe::Exec {
+            period_ms,
+            timeout_ms,
+            success_threshold,
+            failure_threshold,
+            ..
+        } => (
+            *period_ms,
+            *timeout_ms,
+            *success_threshold,
+            *failure_threshold,
+        ),
+    };
+    EffectiveProbe {
+        period_ms: period_ms.unwrap_or(cfg.period_ms),
+        timeout_ms: timeout_ms.unwrap_or(cfg.timeout_ms),
+        success_threshold: success_threshold.unwrap_or(cfg.readiness_success_threshold),
+        failure_threshold: failure_threshold.unwrap_or(match kind {
+            Kind::Readiness => cfg.readiness_failure_threshold,
+            Kind::Liveness => cfg.liveness_failure_threshold,
+        }),
     }
 }
 
@@ -187,7 +243,7 @@ impl ExecProbeRunner {
 impl ProbeRunner for ExecProbeRunner {
     fn run(&self, key: &ContainerKey, host: IpAddr, probe: &Probe, timeout_ms: u64) -> ProbeResult {
         match probe {
-            Probe::Exec { command } => {
+            Probe::Exec { command, .. } => {
                 let Some(exec) = &self.exec else {
                     return Err(NO_EXECUTOR.into());
                 };
@@ -226,8 +282,8 @@ impl ProbeRunner for NetProbeRunner {
     ) -> ProbeResult {
         let timeout = Duration::from_millis(timeout_ms.max(1));
         match probe {
-            Probe::Tcp { port } => connect(host, *port, timeout).map(|_| ()),
-            Probe::Http { path, port } => {
+            Probe::Tcp { port, .. } => connect(host, *port, timeout).map(|_| ()),
+            Probe::Http { path, port, .. } => {
                 let mut s = connect(host, *port, timeout)?;
                 let req =
                     format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
@@ -396,9 +452,10 @@ impl ProbeTracker {
             running.iter().find(|r| {
                 r.key.matches(k)
                     && r.state == ContainerState::Running
-                    && want
-                        .get(k)
-                        .is_some_and(|w| r.spec == w.container && r.host_network == w.host_network)
+                    && want.get(k).is_some_and(|w| {
+                        same_container_spec(&r.spec, &w.container)
+                            && r.host_network == w.host_network
+                    })
             })
         };
         let live = |k: &ContainerKey| live_entry(k).is_some();
@@ -419,7 +476,7 @@ impl ProbeTracker {
         };
         self.states.retain(|(k, _), s| {
             want.get(k).is_some_and(|w| {
-                s.spec == w.container
+                same_container_spec(&s.spec, &w.container)
                     && s.host_network == w.host_network
                     && host_of(k) == Some(s.host)
                     // A restarted run reports a fresh incarnation: drop
@@ -443,7 +500,30 @@ impl ProbeTracker {
             }
             if let Some(st) = self.states.get_mut(&id) {
                 if st.generation == done.generation {
-                    record(&self.cfg, done.kind, st, done.ok);
+                    // Judge the result by the probe's current effective
+                    // thresholds: a timing change since dispatch takes
+                    // effect without resetting the counts. The probe is
+                    // present whenever its state survived the retain
+                    // above; fall back to the config defaults if not.
+                    let eff = want
+                        .get(&id.0)
+                        .and_then(|w| match done.kind {
+                            Kind::Readiness => w.container.readiness.as_ref(),
+                            Kind::Liveness => w.container.liveness.as_ref(),
+                        })
+                        .map_or_else(
+                            || EffectiveProbe {
+                                period_ms: self.cfg.period_ms,
+                                timeout_ms: self.cfg.timeout_ms,
+                                success_threshold: self.cfg.readiness_success_threshold,
+                                failure_threshold: match done.kind {
+                                    Kind::Readiness => self.cfg.readiness_failure_threshold,
+                                    Kind::Liveness => self.cfg.liveness_failure_threshold,
+                                },
+                            },
+                            |probe| effective_probe(&self.cfg, done.kind, probe),
+                        );
+                    record(&eff, done.kind, st, done.ok);
                 }
             }
         }
@@ -454,7 +534,9 @@ impl ProbeTracker {
         // `plan_with_backoff` would observe the same state.
         for (key, w) in &want {
             let observed = running.iter().any(|r| {
-                r.key.matches(key) && r.spec == w.container && r.host_network == w.host_network
+                r.key.matches(key)
+                    && same_container_spec(&r.spec, &w.container)
+                    && r.host_network == w.host_network
             });
             if observed {
                 restarts.reset_if_stable(key, now_ms);
@@ -473,6 +555,7 @@ impl ProbeTracker {
                 (Kind::Liveness, &spec.liveness),
             ] {
                 let Some(probe) = probe else { continue };
+                let eff = effective_probe(&self.cfg, kind, probe);
                 let id = (key.clone(), kind);
                 if !self.states.contains_key(&id) {
                     let generation = self.next_generation;
@@ -499,11 +582,14 @@ impl ProbeTracker {
                 // the synchronous run before.
                 let dispatch = {
                     let st = self.states.get_mut(&id).expect("just inserted");
+                    // A timing-only spec change keeps the state; store
+                    // the current spec so later comparisons see it.
+                    st.spec = spec.clone();
                     if now_ms >= st.next_due_ms
                         && !self.in_flight.contains_key(&id)
                         && self.in_flight.len() < self.cfg.max_concurrent_probes.max(1)
                     {
-                        st.next_due_ms = now_ms.saturating_add(self.cfg.period_ms);
+                        st.next_due_ms = now_ms.saturating_add(eff.period_ms);
                         Some(st.generation)
                     } else {
                         None
@@ -511,10 +597,20 @@ impl ProbeTracker {
                 };
                 if let Some(generation) = dispatch {
                     self.in_flight.insert(id.clone(), generation);
-                    self.dispatch(runner, key.clone(), kind, generation, host, probe.clone());
+                    self.dispatch(
+                        runner,
+                        ProbeJob {
+                            key: key.clone(),
+                            kind,
+                            generation,
+                            host,
+                            probe: probe.clone(),
+                            timeout_ms: eff.timeout_ms,
+                        },
+                    );
                 }
                 let st = self.states.get(&id).expect("just inserted");
-                if kind == Kind::Liveness && st.failures >= self.cfg.liveness_failure_threshold {
+                if kind == Kind::Liveness && st.failures >= eff.failure_threshold {
                     restart_keys.push(key.clone());
                 }
             }
@@ -546,7 +642,7 @@ impl ProbeTracker {
             let exit_code = running.iter().find_map(|r| match r.state {
                 ContainerState::Exited { code }
                     if r.key.matches(key)
-                        && r.spec == w.container
+                        && same_container_spec(&r.spec, &w.container)
                         && r.host_network == w.host_network =>
                 {
                     Some(code)
@@ -582,7 +678,7 @@ impl ProbeTracker {
                             && (r.key.uid.is_empty() || r.key.uid == pod.metadata.uid)
                             && r.key.container == c.name
                             && r.state == ContainerState::Exited { code: 0 }
-                            && r.spec == *c
+                            && same_container_spec(&r.spec, c)
                             && r.host_network == pod.spec.host_network
                     })
                 });
@@ -663,23 +759,32 @@ impl ProbeTracker {
     }
 }
 
+/// One dispatched probe run, with its effective timeout.
+struct ProbeJob {
+    key: ContainerKey,
+    kind: Kind,
+    generation: u64,
+    host: IpAddr,
+    probe: Probe,
+    timeout_ms: u64,
+}
+
 impl ProbeTracker {
     /// Run one probe on a fresh worker thread; the result comes back over
     /// the completion channel and is collected by a later tick.
-    fn dispatch(
-        &self,
-        runner: &Arc<dyn ProbeRunner>,
-        key: ContainerKey,
-        kind: Kind,
-        generation: u64,
-        host: IpAddr,
-        probe: Probe,
-    ) {
+    fn dispatch(&self, runner: &Arc<dyn ProbeRunner>, job: ProbeJob) {
+        let ProbeJob {
+            key,
+            kind,
+            generation,
+            host,
+            probe,
+            timeout_ms,
+        } = job;
         let runner = Arc::clone(runner);
         let tx = self.tx.clone();
         let worker_key = key.clone();
         let running = Arc::clone(&self.running);
-        let timeout_ms = self.cfg.timeout_ms;
         running.fetch_add(1, Ordering::SeqCst);
         let spawned = std::thread::Builder::new()
             .name("fleetr-probe".into())
@@ -713,17 +818,17 @@ impl ProbeTracker {
     }
 }
 
-fn record(cfg: &ProbeConfig, kind: Kind, st: &mut State, ok: bool) {
+fn record(eff: &EffectiveProbe, kind: Kind, st: &mut State, ok: bool) {
     if ok {
         st.successes = st.successes.saturating_add(1);
         st.failures = 0;
-        if kind == Kind::Readiness && st.successes >= cfg.readiness_success_threshold {
+        if kind == Kind::Readiness && st.successes >= eff.success_threshold {
             st.ready = true;
         }
     } else {
         st.failures = st.failures.saturating_add(1);
         st.successes = 0;
-        if kind == Kind::Readiness && st.failures >= cfg.readiness_failure_threshold {
+        if kind == Kind::Readiness && st.failures >= eff.failure_threshold {
             st.ready = false;
         }
     }
@@ -772,6 +877,7 @@ mod tests {
         default: bool,
         runs: usize,
         hosts: Vec<IpAddr>,
+        timeouts: Vec<u64>,
     }
 
     impl Script {
@@ -782,15 +888,20 @@ mod tests {
         fn hosts(&self) -> Vec<IpAddr> {
             self.inner.lock().unwrap().hosts.clone()
         }
+
+        fn timeouts(&self) -> Vec<u64> {
+            self.inner.lock().unwrap().timeouts.clone()
+        }
     }
 
     impl ProbeRunner for Script {
-        fn run(&self, k: &ContainerKey, host: IpAddr, p: &Probe, _t: u64) -> ProbeResult {
+        fn run(&self, k: &ContainerKey, host: IpAddr, p: &Probe, t: u64) -> ProbeResult {
             let mut inner = self.inner.lock().unwrap();
             inner.runs += 1;
             inner.hosts.push(host);
+            inner.timeouts.push(t);
             let port = match p {
-                Probe::Tcp { port } | Probe::Http { port, .. } => *port,
+                Probe::Tcp { port, .. } | Probe::Http { port, .. } => *port,
                 Probe::Exec { .. } => 0,
             };
             let targeted = inner
@@ -816,6 +927,7 @@ mod tests {
                 default,
                 runs: 0,
                 hosts: Vec::new(),
+                timeouts: Vec::new(),
             })),
         }
     }
@@ -866,7 +978,13 @@ mod tests {
     }
 
     fn tcp() -> Option<Probe> {
-        Some(Probe::Tcp { port: 80 })
+        Some(Probe::Tcp {
+            port: 80,
+            period_ms: None,
+            timeout_ms: None,
+            success_threshold: None,
+            failure_threshold: None,
+        })
     }
 
     fn pod(readiness: Option<Probe>, liveness: Option<Probe>) -> Pod {
@@ -1336,6 +1454,10 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 &Probe::Exec {
                     command: vec!["true".into()],
+                    period_ms: None,
+                    timeout_ms: None,
+                    success_threshold: None,
+                    failure_threshold: None,
                 },
                 100,
             )
@@ -1351,6 +1473,10 @@ mod tests {
         let pod = pod(
             Some(Probe::Exec {
                 command: vec!["true".into()],
+                period_ms: None,
+                timeout_ms: None,
+                success_threshold: None,
+                failure_threshold: None,
             }),
             None,
         );
@@ -1414,6 +1540,10 @@ mod tests {
     fn exec_probe() -> Probe {
         Probe::Exec {
             command: vec!["/bin/check".into(), "--ready".into()],
+            period_ms: None,
+            timeout_ms: None,
+            success_threshold: None,
+            failure_threshold: None,
         }
     }
 
@@ -1485,7 +1615,13 @@ mod tests {
             .run(
                 &key(),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
-                &Probe::Exec { command: vec![] },
+                &Probe::Exec {
+                    command: vec![],
+                    period_ms: None,
+                    timeout_ms: None,
+                    success_threshold: None,
+                    failure_threshold: None,
+                },
                 50,
             )
             .unwrap_err();
@@ -1507,7 +1643,13 @@ mod tests {
             .run(
                 &key(),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
-                &Probe::Tcp { port: closed },
+                &Probe::Tcp {
+                    port: closed,
+                    period_ms: None,
+                    timeout_ms: None,
+                    success_threshold: None,
+                    failure_threshold: None,
+                },
                 500,
             )
             .is_err());
@@ -1543,7 +1685,13 @@ mod tests {
             .run(
                 &key(),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
-                &Probe::Tcp { port },
+                &Probe::Tcp {
+                    port,
+                    period_ms: None,
+                    timeout_ms: None,
+                    success_threshold: None,
+                    failure_threshold: None,
+                },
                 500
             )
             .is_ok());
@@ -1555,7 +1703,13 @@ mod tests {
             .run(
                 &key(),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
-                &Probe::Tcp { port: closed },
+                &Probe::Tcp {
+                    port: closed,
+                    period_ms: None,
+                    timeout_ms: None,
+                    success_threshold: None,
+                    failure_threshold: None,
+                },
                 500
             )
             .is_err());
@@ -1567,6 +1721,10 @@ mod tests {
         let http = |port| Probe::Http {
             path: "/healthz".into(),
             port,
+            period_ms: None,
+            timeout_ms: None,
+            success_threshold: None,
+            failure_threshold: None,
         };
         for (reply, ok) in [
             ("HTTP/1.1 200 OK\r\n\r\n", true),
@@ -1599,6 +1757,10 @@ mod tests {
                 &Probe::Http {
                     path: "/healthz".into(),
                     port,
+                    period_ms: None,
+                    timeout_ms: None,
+                    success_threshold: None,
+                    failure_threshold: None,
                 },
                 150,
             )
@@ -1864,7 +2026,14 @@ mod tests {
         let mut rs = RestartTracker::new(BACKOFF);
         let mut probes = ProbeTracker::new(cfg());
         let r = script(true, &[]);
-        let out = settled(&mut probes, &[p], &rt.list(), &mut rs, &arc(&r), 0);
+        let out = settled(
+            &mut probes,
+            std::slice::from_ref(&p),
+            &rt.list(),
+            &mut rs,
+            &arc(&r),
+            0,
+        );
         assert!(out.status.is_empty(), "{:?}", out.status);
         assert!(out.ops.is_empty());
         assert_eq!(r.runs(), 0);
@@ -1877,7 +2046,19 @@ mod tests {
             liveness_failure_threshold: 1,
             ..cfg()
         };
-        let mut h = H::new(pod(tcp(), Some(Probe::Tcp { port: 81 })), c);
+        let mut h = H::new(
+            pod(
+                tcp(),
+                Some(Probe::Tcp {
+                    port: 81,
+                    period_ms: None,
+                    timeout_ms: None,
+                    success_threshold: None,
+                    failure_threshold: None,
+                }),
+            ),
+            c,
+        );
         // Readiness (port 80) always passes; liveness (port 81) passes
         // once, then fails. Keyed by port: the probes run in parallel.
         let r = script_targets(true, &[("a", 81, &[true, false])]);
@@ -2518,7 +2699,14 @@ mod tests {
             let mut probes = ProbeTracker::new(cfg());
             let mut rs = RestartTracker::new(BACKOFF);
             let runner = script(true, &[]);
-            let out = settled(&mut probes, &[p], &running, &mut rs, &arc(&runner), 0);
+            let out = settled(
+                &mut probes,
+                std::slice::from_ref(&p),
+                &running,
+                &mut rs,
+                &arc(&runner),
+                0,
+            );
             if probed {
                 assert_eq!(out.status["p"].phase, PodPhase::Running, "uid {uid:?}");
                 assert!(out.status["p"].ready, "uid {uid:?}");
@@ -2543,7 +2731,14 @@ mod tests {
             let mut probes = ProbeTracker::new(cfg());
             let mut rs = RestartTracker::new(BACKOFF);
             let runner = script(true, &[]);
-            let out = settled(&mut probes, &[p], &running, &mut rs, &arc(&runner), 0);
+            let out = settled(
+                &mut probes,
+                std::slice::from_ref(&p),
+                &running,
+                &mut rs,
+                &arc(&runner),
+                0,
+            );
             let want = if succeeded {
                 PodPhase::Succeeded
             } else {
@@ -2551,5 +2746,192 @@ mod tests {
             };
             assert_eq!(out.status["p"].phase, want, "uid {uid:?}");
         }
+    }
+
+    /// A Tcp probe with explicit per-probe timing fields.
+    fn tcp_timed(
+        period_ms: Option<u64>,
+        timeout_ms: Option<u64>,
+        success_threshold: Option<u32>,
+        failure_threshold: Option<u32>,
+    ) -> Option<Probe> {
+        Some(Probe::Tcp {
+            port: 80,
+            period_ms,
+            timeout_ms,
+            success_threshold,
+            failure_threshold,
+        })
+    }
+
+    /// fleetr-agent#51: `None` fields resolve to the ProbeConfig
+    /// defaults (failure default per kind); set fields override them.
+    #[test]
+    fn effective_probe_falls_back_per_field() {
+        let c = ProbeConfig {
+            period_ms: 100,
+            timeout_ms: 50,
+            readiness_success_threshold: 2,
+            readiness_failure_threshold: 3,
+            liveness_failure_threshold: 4,
+            ..ProbeConfig::default()
+        };
+        let none = tcp().unwrap();
+        assert_eq!(
+            effective_probe(&c, Kind::Readiness, &none),
+            EffectiveProbe {
+                period_ms: 100,
+                timeout_ms: 50,
+                success_threshold: 2,
+                failure_threshold: 3,
+            }
+        );
+        assert_eq!(
+            effective_probe(&c, Kind::Liveness, &none).failure_threshold,
+            4
+        );
+        let some = tcp_timed(Some(7), Some(8), Some(9), Some(10)).unwrap();
+        assert_eq!(
+            effective_probe(&c, Kind::Liveness, &some),
+            EffectiveProbe {
+                period_ms: 7,
+                timeout_ms: 8,
+                success_threshold: 9,
+                failure_threshold: 10,
+            }
+        );
+    }
+
+    /// fleetr-agent#51: dispatch follows the probe's own period, not
+    /// the config period, and the runner gets the probe's timeout.
+    /// Fails on the old behaviour (second run at t=110, timeout 50).
+    #[test]
+    fn per_probe_period_and_timeout_are_used() {
+        let p = pod(tcp_timed(Some(1_000), Some(777), None, None), None);
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let r = script(true, &[]);
+        let running = reported(&p, 0);
+        settled(
+            &mut probes,
+            std::slice::from_ref(&p),
+            &running,
+            &mut rs,
+            &arc(&r),
+            10,
+        );
+        assert_eq!(r.runs(), 1);
+        // The config period (100) has elapsed; the probe's has not.
+        settled(
+            &mut probes,
+            std::slice::from_ref(&p),
+            &running,
+            &mut rs,
+            &arc(&r),
+            110,
+        );
+        assert_eq!(r.runs(), 1, "dispatched on the config period");
+        settled(
+            &mut probes,
+            std::slice::from_ref(&p),
+            &running,
+            &mut rs,
+            &arc(&r),
+            1_010,
+        );
+        assert_eq!(r.runs(), 2);
+        assert_eq!(r.timeouts(), vec![777, 777]);
+    }
+
+    /// fleetr-agent#51: readiness flips at the probe's own success and
+    /// failure thresholds, not the config defaults (1 and 1 here).
+    #[test]
+    fn per_probe_readiness_thresholds_are_used() {
+        let p = pod(tcp_timed(None, None, Some(2), Some(2)), None);
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let r = script(false, &[true, true, false, false]);
+        let running = reported(&p, 0);
+        let mut ready = Vec::new();
+        for i in 0..4u64 {
+            let out = settled(
+                &mut probes,
+                std::slice::from_ref(&p),
+                &running,
+                &mut rs,
+                &arc(&r),
+                i * 100,
+            );
+            ready.push(out.status["p"].ready);
+        }
+        assert_eq!(ready, vec![false, true, true, false]);
+    }
+
+    /// fleetr-agent#51: liveness restarts at the probe's own failure
+    /// threshold (2), even though the config threshold is 1.
+    #[test]
+    fn per_probe_liveness_threshold_is_used() {
+        let c = ProbeConfig {
+            liveness_failure_threshold: 1,
+            ..cfg()
+        };
+        let p = pod(None, tcp_timed(None, None, None, Some(2)));
+        let mut probes = ProbeTracker::new(c);
+        let mut rs = RestartTracker::new(BACKOFF);
+        let r = script(false, &[]);
+        let running = reported(&p, 0);
+        let out = settled(
+            &mut probes,
+            std::slice::from_ref(&p),
+            &running,
+            &mut rs,
+            &arc(&r),
+            0,
+        );
+        assert!(out.ops.is_empty(), "stopped at the config threshold");
+        let out = settled(
+            &mut probes,
+            std::slice::from_ref(&p),
+            &running,
+            &mut rs,
+            &arc(&r),
+            100,
+        );
+        assert_eq!(out.ops, vec![Op::Stop(key())]);
+    }
+
+    /// fleetr-agent#51: changing only the probe timing fields between
+    /// ticks keeps the counted successes: one success under a
+    /// threshold of 2, then the threshold drops to 1 and the next
+    /// success makes the Pod ready without a third run. The running
+    /// container still reports the old spec. Fails if a timing change
+    /// drops the state (the count would restart and stay not ready).
+    #[test]
+    fn a_timing_only_change_keeps_the_counts() {
+        let before = pod(tcp_timed(None, None, Some(2), None), None);
+        let after = pod(tcp_timed(None, None, Some(1), None), None);
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let r = script(true, &[]);
+        let running = reported(&before, 0);
+        let out = settled(
+            &mut probes,
+            std::slice::from_ref(&before),
+            &running,
+            &mut rs,
+            &arc(&r),
+            0,
+        );
+        assert!(!out.status["p"].ready, "one of two successes");
+        let out = settled(
+            &mut probes,
+            std::slice::from_ref(&after),
+            &running,
+            &mut rs,
+            &arc(&r),
+            100,
+        );
+        assert!(out.status["p"].ready, "count reset by the timing change");
+        assert_eq!(r.runs(), 2);
     }
 }
