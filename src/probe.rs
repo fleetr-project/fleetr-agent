@@ -354,6 +354,20 @@ struct State {
     /// longer matches, so a result never lands on a recreated container.
     generation: u64,
     next_due_ms: u64,
+    /// When the probe was last dispatched (`None` before the first
+    /// run). A period change recomputes `next_due_ms` from here, so
+    /// the new period applies to the current interval instead of
+    /// only from the next dispatch.
+    last_dispatch_ms: Option<u64>,
+    /// Effective period `next_due_ms` was computed with; a different
+    /// effective period on a later tick triggers the recomputation.
+    period_ms: u64,
+    /// A tick found the probe due but could not dispatch it (the
+    /// concurrency bound was reached, or the previous run was still
+    /// in flight). Such a probe stays due: a period change must not
+    /// postpone it, unlike a probe whose due time merely arrived
+    /// between ticks, where a lengthened period still applies.
+    overdue: bool,
     successes: u32,
     failures: u32,
     /// Readiness verdict (always false for liveness states).
@@ -569,6 +583,9 @@ impl ProbeTracker {
                             incarnation,
                             generation,
                             next_due_ms: now_ms,
+                            last_dispatch_ms: None,
+                            period_ms: eff.period_ms,
+                            overdue: false,
                             successes: 0,
                             failures: 0,
                             ready: false,
@@ -585,13 +602,47 @@ impl ProbeTracker {
                     // A timing-only spec change keeps the state; store
                     // the current spec so later comparisons see it.
                     st.spec = spec.clone();
+                    // A period change applies to the current interval:
+                    // recompute the due time from the last dispatch, so
+                    // shrinking dispatches once `last + new period` is
+                    // reached and lengthening holds the probe until
+                    // then. A probe that is already due (skipped by the
+                    // concurrency bound or still in flight) is never
+                    // postponed by the recomputation.
+                    if st.period_ms != eff.period_ms {
+                        if let Some(last) = st.last_dispatch_ms {
+                            if !st.overdue {
+                                st.next_due_ms = last.saturating_add(eff.period_ms);
+                            }
+                        }
+                        st.period_ms = eff.period_ms;
+                    }
+                    // Re-evaluate the readiness verdict against the
+                    // existing counts every tick, so a threshold change
+                    // takes effect without another probe run (liveness
+                    // already re-evaluates below). The counts are
+                    // mutually exclusive: `record` zeroes the other.
+                    if kind == Kind::Readiness {
+                        if st.successes > 0 && st.successes >= eff.success_threshold {
+                            st.ready = true;
+                        }
+                        if st.failures > 0 && st.failures >= eff.failure_threshold {
+                            st.ready = false;
+                        }
+                    }
                     if now_ms >= st.next_due_ms
                         && !self.in_flight.contains_key(&id)
                         && self.in_flight.len() < self.cfg.max_concurrent_probes.max(1)
                     {
+                        st.last_dispatch_ms = Some(now_ms);
+                        st.period_ms = eff.period_ms;
+                        st.overdue = false;
                         st.next_due_ms = now_ms.saturating_add(eff.period_ms);
                         Some(st.generation)
                     } else {
+                        if now_ms >= st.next_due_ms {
+                            st.overdue = true;
+                        }
                         None
                     }
                 };
@@ -2933,5 +2984,220 @@ mod tests {
         );
         assert!(out.status["p"].ready, "count reset by the timing change");
         assert_eq!(r.runs(), 2);
+    }
+
+    /// fleetr-agent#51 review fix: shrinking the period applies to
+    /// the current interval — the next run is due one new period
+    /// after the last dispatch, not when the old interval expires.
+    /// Fails if `next_due_ms` is only set at dispatch.
+    #[test]
+    fn shrinking_the_period_applies_to_the_current_interval() {
+        let before = pod(tcp_timed(Some(10_000), None, None, None), None);
+        let after = pod(tcp_timed(Some(100), None, None, None), None);
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let r = script(true, &[]);
+        let running = reported(&before, 0);
+        settled(
+            &mut probes,
+            std::slice::from_ref(&before),
+            &running,
+            &mut rs,
+            &arc(&r),
+            0,
+        );
+        assert_eq!(r.runs(), 1);
+        settled(
+            &mut probes,
+            std::slice::from_ref(&after),
+            &running,
+            &mut rs,
+            &arc(&r),
+            99,
+        );
+        assert_eq!(r.runs(), 1, "ran before last dispatch + new period");
+        settled(
+            &mut probes,
+            std::slice::from_ref(&after),
+            &running,
+            &mut rs,
+            &arc(&r),
+            100,
+        );
+        assert_eq!(r.runs(), 2, "shrink did not take effect");
+    }
+
+    /// fleetr-agent#51 review fix: lengthening the period also
+    /// applies to the current interval — no run at the old due time,
+    /// the next run is one new period after the last dispatch.
+    #[test]
+    fn lengthening_the_period_applies_to_the_current_interval() {
+        let before = pod(tcp_timed(Some(100), None, None, None), None);
+        let after = pod(tcp_timed(Some(10_000), None, None, None), None);
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let r = script(true, &[]);
+        let running = reported(&before, 0);
+        settled(
+            &mut probes,
+            std::slice::from_ref(&before),
+            &running,
+            &mut rs,
+            &arc(&r),
+            0,
+        );
+        assert_eq!(r.runs(), 1);
+        // The old due time passes with the longer period in effect.
+        settled(
+            &mut probes,
+            std::slice::from_ref(&after),
+            &running,
+            &mut rs,
+            &arc(&r),
+            100,
+        );
+        assert_eq!(r.runs(), 1, "ran at the old due time");
+        settled(
+            &mut probes,
+            std::slice::from_ref(&after),
+            &running,
+            &mut rs,
+            &arc(&r),
+            10_000,
+        );
+        assert_eq!(r.runs(), 2);
+    }
+
+    /// fleetr-agent#51 review fix: a probe that was already due and
+    /// skipped by the concurrency bound is not postponed by a period
+    /// lengthening; it dispatches as soon as a slot frees, well
+    /// before `last dispatch + new period`. Fails if the due-time
+    /// recomputation ignores the skipped round.
+    #[test]
+    fn an_overdue_probe_is_not_postponed_by_lengthening() {
+        let c = ProbeConfig {
+            max_concurrent_probes: 1,
+            ..cfg()
+        };
+        let blocker = multi_pod(
+            "p1",
+            NODE,
+            vec![ctr("a", tcp_timed(Some(50), None, None, None))],
+        );
+        let target = multi_pod(
+            "p2",
+            NODE,
+            vec![ctr("a", tcp_timed(Some(90), None, None, None))],
+        );
+        let lengthened = multi_pod(
+            "p2",
+            NODE,
+            vec![ctr("a", tcp_timed(Some(10_000), None, None, None))],
+        );
+        let mut rt = fake();
+        for p in [&blocker, &target] {
+            rt.start(&ck(&p.metadata.name, "a"), &p.spec.containers[0], false)
+                .unwrap();
+        }
+        let mut probes = ProbeTracker::new(c);
+        let mut rs = RestartTracker::new(BACKOFF);
+        let gate = Arc::new(Gate::new());
+        let runner: Arc<dyn ProbeRunner> = gate.clone();
+        let pods = [blocker.clone(), target.clone()];
+        // t=0: the blocker takes the only slot; the target is skipped.
+        probes.tick(NODE, &pods, &rt.list(), &mut rs, &runner, 0);
+        gate.wait_started(1);
+        gate.release();
+        wait_idle(&probes);
+        // t=10: collect the blocker, dispatch the target (due again
+        // at t=100). t=20 collects it; t=50 and t=100 dispatch the
+        // blocker, whose in-flight entry takes the slot at t=100 so
+        // the due target is skipped that round.
+        for (now, started) in [(10, 2), (20, 2), (50, 3), (60, 3), (100, 4)] {
+            probes.tick(NODE, &pods, &rt.list(), &mut rs, &runner, now);
+            gate.wait_started(started);
+            wait_idle(&probes);
+            assert_eq!(gate.started(), started, "t={now}");
+        }
+        // Lengthening the target's period must not postpone the
+        // overdue probe: it dispatches on the next tick.
+        let pods = [blocker, lengthened];
+        probes.tick(NODE, &pods, &rt.list(), &mut rs, &runner, 101);
+        gate.wait_started(5);
+        assert_eq!(gate.started(), 5, "overdue probe was postponed");
+    }
+
+    /// fleetr-agent#51 review fix: lowering the readiness success
+    /// threshold flips readiness on the next tick, re-evaluated
+    /// against the existing count, without another probe run; the
+    /// failure-threshold mirror clears readiness the same way.
+    /// Fails if thresholds are only judged in `record`.
+    #[test]
+    fn lowering_a_readiness_threshold_takes_effect_without_a_run() {
+        // Success mirror: one success under a threshold of 2, then
+        // the threshold drops to 1 before the next period.
+        let before = pod(tcp_timed(None, None, Some(2), None), None);
+        let after = pod(tcp_timed(None, None, Some(1), None), None);
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let r = script(true, &[]);
+        let running = reported(&before, 0);
+        let out = settled(
+            &mut probes,
+            std::slice::from_ref(&before),
+            &running,
+            &mut rs,
+            &arc(&r),
+            0,
+        );
+        assert!(!out.status["p"].ready, "one of two successes");
+        let out = settled(
+            &mut probes,
+            std::slice::from_ref(&after),
+            &running,
+            &mut rs,
+            &arc(&r),
+            50,
+        );
+        assert!(out.status["p"].ready, "threshold change not re-evaluated");
+        assert_eq!(r.runs(), 1, "readiness needed another run");
+
+        // Failure mirror: ready, one failure under a failure
+        // threshold of 2 (still ready), then the threshold drops
+        // to 1 and readiness clears without another run.
+        let before = pod(tcp_timed(None, None, Some(1), Some(2)), None);
+        let after = pod(tcp_timed(None, None, Some(1), Some(1)), None);
+        let mut probes = ProbeTracker::new(cfg());
+        let mut rs = RestartTracker::new(BACKOFF);
+        let r = script(false, &[true, false]);
+        let running = reported(&before, 0);
+        let out = settled(
+            &mut probes,
+            std::slice::from_ref(&before),
+            &running,
+            &mut rs,
+            &arc(&r),
+            0,
+        );
+        assert!(out.status["p"].ready);
+        let out = settled(
+            &mut probes,
+            std::slice::from_ref(&before),
+            &running,
+            &mut rs,
+            &arc(&r),
+            100,
+        );
+        assert!(out.status["p"].ready, "one of two failures");
+        let out = settled(
+            &mut probes,
+            std::slice::from_ref(&after),
+            &running,
+            &mut rs,
+            &arc(&r),
+            150,
+        );
+        assert!(!out.status["p"].ready, "threshold change not re-evaluated");
+        assert_eq!(r.runs(), 2, "readiness needed another run");
     }
 }
