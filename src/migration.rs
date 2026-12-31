@@ -56,12 +56,35 @@
 //! Reports that do not match the Pod's outstanding step are stale and
 //! ignored.
 //!
-//! shortcut: dedupe state (completed steps) is in-memory only and grows
-//! with the number of migrations this agent has executed; revisit when
-//! the controller persists migration state, since a restarted executor
-//! must resume dedupe rather than restart it.
+//! - **Bounded dedupe state.** At most
+//!   [`MAX_COMPLETED_DEDUPE_ENTRIES`] completed (migration, step)
+//!   entries are retained; when a new completion would exceed the cap,
+//!   the oldest-completed entries are evicted first. Entries belonging
+//!   to a migration that still has an active or queued step on any Pod
+//!   are never evicted, so a late duplicate mid-migration stays a
+//!   duplicate (the retained count can therefore exceed the cap only by
+//!   the steps of migrations still in flight). After an entry is
+//!   evicted, a re-delivered step is treated as new and would
+//!   re-execute. That is safe only under this assumption: the planner
+//!   stops re-delivering a migration's commands once the migration is
+//!   terminal, and eviction happens long after that (the cap retains
+//!   well over a hundred migrations' worth of steps), so no legitimate
+//!   re-delivery can arrive after its entry is gone.
+//!
+//! shortcut: dedupe state (completed steps) is in-memory only; revisit
+//! when the controller persists migration state, since a restarted
+//! executor must resume dedupe rather than restart it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Cap on retained completed-step dedupe entries; see the module docs
+/// for the eviction semantics. A migration has at most one entry per
+/// step kind (7 kinds), so 1024 entries retain the dedupe history of
+/// well over a hundred finished migrations — far beyond any plausible
+/// planner re-delivery lag, since re-delivery stops when a migration
+/// turns terminal — while keeping the map's memory footprint trivial
+/// next to the Pods the agent runs.
+pub const MAX_COMPLETED_DEDUPE_ENTRIES: usize = 1024;
 
 /// One migration step a planner can ask this agent to execute. The step
 /// kind (see [`MigrationStep::kind`]) is the dedupe key together with
@@ -312,8 +335,13 @@ pub struct MigrationExecutor {
     /// duplicate delivery. `None` for a drain/stop superseded by a
     /// restore (cancelled, dropped from the queue, or not yet
     /// delivered): a duplicate is acknowledged but reports no event,
-    /// since the step never ran.
+    /// since the step never ran. Bounded by
+    /// [`MAX_COMPLETED_DEDUPE_ENTRIES`] (plus in-flight migrations'
+    /// entries, which are never evicted).
     completed: BTreeMap<(String, StepKind), Option<EventKind>>,
+    /// Keys of `completed` in completion order, oldest first: the
+    /// eviction queue. Every key in `completed` appears exactly once.
+    completed_order: VecDeque<(String, StepKind)>,
 }
 
 impl MigrationExecutor {
@@ -367,12 +395,6 @@ impl MigrationExecutor {
         // queued steps and late first deliveries alike are acknowledged
         // as Duplicate instead of acting on the restored source.
         if kind == StepKind::RestoreSourceTargets {
-            self.completed
-                .entry((command.migration.clone(), StepKind::DrainSource))
-                .or_insert(None);
-            self.completed
-                .entry((command.migration.clone(), StepKind::StopSource))
-                .or_insert(None);
             // Cancel an in-progress drain of the same migration instead
             // of queueing behind it, and drop a queued drain/stop of the
             // same migration (queued behind any outstanding step) so it
@@ -389,8 +411,10 @@ impl MigrationExecutor {
                     && matches!(q.step.kind(), StepKind::StopSource | StepKind::DrainSource))
             });
         }
+        let restore_migration =
+            (kind == StepKind::RestoreSourceTargets).then(|| command.migration.clone());
         let pod = self.pods.entry(command.pod.clone()).or_default();
-        if pod.active.is_none() {
+        let outcome = if pod.active.is_none() {
             let mut outcome = Outcome {
                 disposition: Some(Disposition::Accepted),
                 ..Outcome::default()
@@ -403,7 +427,16 @@ impl MigrationExecutor {
                 disposition: Some(Disposition::Queued),
                 ..Outcome::default()
             }
+        };
+        // Record the superseded drain/stop only now that the restore
+        // itself is active or queued: eviction never drops entries of a
+        // migration with an active or queued step, so these entries
+        // cannot be evicted while the restore is still in flight.
+        if let Some(migration) = restore_migration {
+            self.record_completed_if_absent((migration.clone(), StepKind::DrainSource), None);
+            self.record_completed_if_absent((migration, StepKind::StopSource), None);
         }
+        outcome
     }
 
     /// Report the outcome of an action for `pod` at `now_ms`. Completes
@@ -484,6 +517,69 @@ impl MigrationExecutor {
             .map(|a| a.step)
     }
 
+    /// Number of completed-step dedupe entries currently retained.
+    /// Bounded by [`MAX_COMPLETED_DEDUPE_ENTRIES`], except that entries
+    /// of migrations with an active or queued step are never evicted,
+    /// so the count can exceed the cap by those in-flight entries.
+    pub fn completed_dedupe_len(&self) -> usize {
+        self.completed.len()
+    }
+
+    /// Record a completed step for dedupe, evicting oldest-completed
+    /// entries past the cap. Re-recording an existing key updates its
+    /// event but keeps its original completion order.
+    fn record_completed(&mut self, key: (String, StepKind), event: Option<EventKind>) {
+        if self.completed.insert(key.clone(), event).is_none() {
+            self.completed_order.push_back(key);
+        }
+        self.evict_completed();
+    }
+
+    /// Like [`MigrationExecutor::record_completed`], but an existing
+    /// entry (e.g. a real completion event) is preserved.
+    fn record_completed_if_absent(&mut self, key: (String, StepKind), event: Option<EventKind>) {
+        if !self.completed.contains_key(&key) {
+            self.record_completed(key, event);
+        }
+    }
+
+    /// Evict oldest-completed dedupe entries until at most
+    /// [`MAX_COMPLETED_DEDUPE_ENTRIES`] remain. Entries whose migration
+    /// still has an active or queued step on any Pod are skipped, so a
+    /// late duplicate mid-migration stays a duplicate; if every excess
+    /// entry is protected, the map stays over the cap until those
+    /// migrations finish.
+    fn evict_completed(&mut self) {
+        if self.completed.len() <= MAX_COMPLETED_DEDUPE_ENTRIES {
+            return;
+        }
+        let in_flight: BTreeSet<&str> = self
+            .pods
+            .values()
+            .flat_map(|state| {
+                state
+                    .active
+                    .iter()
+                    .map(|a| a.migration.as_str())
+                    .chain(state.queue.iter().map(|q| q.migration.as_str()))
+            })
+            .collect();
+        while self.completed.len() > MAX_COMPLETED_DEDUPE_ENTRIES {
+            let Some(index) = self
+                .completed_order
+                .iter()
+                .position(|(migration, _)| !in_flight.contains(migration.as_str()))
+            else {
+                break;
+            };
+            let key = self
+                .completed_order
+                .remove(index)
+                .expect("index from position");
+            self.completed.remove(&key);
+        }
+    }
+
     /// Make `command` the Pod's outstanding step and emit its action.
     fn dispatch(&mut self, command: MigrationCommand, now_ms: u64, outcome: &mut Outcome) {
         let (kind, drain_deadline_ms) = match command.step {
@@ -533,8 +629,7 @@ impl MigrationExecutor {
         let Some(active) = state.active.take() else {
             return;
         };
-        self.completed
-            .insert((active.migration.clone(), active.step.kind()), event);
+        self.record_completed((active.migration.clone(), active.step.kind()), event);
         if let Some(event) = event {
             outcome.events.push(Event {
                 migration: active.migration,
@@ -965,6 +1060,87 @@ mod tests {
             event_kinds(&ex.report("web", Report::TargetStopped, 1)),
             [EventKind::TargetStopped]
         );
+    }
+
+    /// Deliver and complete one fence step for `migration` on `pod`.
+    fn complete_fence(ex: &mut MigrationExecutor, migration: &str, pod: &str) {
+        let out = ex.handle_command(cmd(migration, pod, MigrationStep::FenceSource), 0);
+        assert_eq!(out.disposition, Some(Disposition::Accepted));
+        let out = ex.report(pod, Report::WriterStopped, 1);
+        assert_eq!(event_kinds(&out), [EventKind::SourceFenced]);
+    }
+
+    #[test]
+    fn dedupe_state_is_capped_and_oldest_entry_is_evicted_first() {
+        let mut ex = MigrationExecutor::new();
+        let total = MAX_COMPLETED_DEDUPE_ENTRIES + 5;
+        for i in 0..total {
+            complete_fence(&mut ex, &format!("m{i}"), "web");
+            assert!(ex.completed_dedupe_len() <= MAX_COMPLETED_DEDUPE_ENTRIES);
+        }
+        assert_eq!(ex.completed_dedupe_len(), MAX_COMPLETED_DEDUPE_ENTRIES);
+
+        // A recent entry still dedupes and re-reports its event.
+        let recent = format!("m{}", total - 1);
+        let out = ex.handle_command(cmd(&recent, "web", MigrationStep::FenceSource), 2);
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+        assert_eq!(event_kinds(&out), [EventKind::SourceFenced]);
+
+        // The oldest entries were evicted: m0's re-delivery is treated
+        // as new and re-executes instead of deduping.
+        let out = ex.handle_command(cmd("m0", "web", MigrationStep::FenceSource), 3);
+        assert_eq!(out.disposition, Some(Disposition::Accepted));
+        assert_eq!(action_kinds(&out), [ActionKind::StopWriter]);
+    }
+
+    #[test]
+    fn entry_of_migration_with_active_step_survives_eviction_pressure() {
+        let mut ex = MigrationExecutor::new();
+        // m-active completes a fence (its dedupe entry is the oldest),
+        // then keeps a step active on web.
+        complete_fence(&mut ex, "m-active", "web");
+        let out = ex.handle_command(cmd("m-active", "web", MigrationStep::StartTarget), 2);
+        assert_eq!(out.disposition, Some(Disposition::Accepted));
+
+        // Far more completions than the cap, all on another Pod.
+        for i in 0..MAX_COMPLETED_DEDUPE_ENTRIES + 10 {
+            complete_fence(&mut ex, &format!("filler{i}"), "api");
+        }
+        assert_eq!(ex.completed_dedupe_len(), MAX_COMPLETED_DEDUPE_ENTRIES);
+
+        // The oldest filler was evicted, but m-active's older entry was
+        // protected by its active step: a late duplicate fence is still
+        // a duplicate, not queued as new work behind the start.
+        let out = ex.handle_command(cmd("filler0", "api", MigrationStep::FenceSource), 3);
+        assert_eq!(out.disposition, Some(Disposition::Accepted));
+        ex.report("api", Report::WriterStopped, 4);
+        let out = ex.handle_command(cmd("m-active", "web", MigrationStep::FenceSource), 5);
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+        assert_eq!(event_kinds(&out), [EventKind::SourceFenced]);
+    }
+
+    #[test]
+    fn entry_of_migration_with_queued_step_survives_eviction_pressure() {
+        let mut ex = MigrationExecutor::new();
+        // m-queued completes a fence, then queues a resume behind an
+        // unrelated migration's active step on the same Pod.
+        complete_fence(&mut ex, "m-queued", "web");
+        ex.handle_command(cmd("m-block", "web", MigrationStep::StartTarget), 2);
+        let out = ex.handle_command(cmd("m-queued", "web", MigrationStep::ResumeSource), 3);
+        assert_eq!(out.disposition, Some(Disposition::Queued));
+
+        for i in 0..MAX_COMPLETED_DEDUPE_ENTRIES + 10 {
+            complete_fence(&mut ex, &format!("filler{i}"), "api");
+        }
+
+        // m-queued's fence entry survived: the duplicate is acked with
+        // its event re-reported, not queued behind the resume.
+        let out = ex.handle_command(cmd("m-queued", "web", MigrationStep::FenceSource), 4);
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+        assert_eq!(event_kinds(&out), [EventKind::SourceFenced]);
     }
 
     #[test]
