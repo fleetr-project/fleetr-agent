@@ -1144,6 +1144,59 @@ mod tests {
     }
 
     #[test]
+    fn restore_records_superseded_steps_only_once_restore_is_in_flight() {
+        let mut ex = MigrationExecutor::new();
+        // m-r completes its drain first, so its dedupe entry is the
+        // oldest in the map.
+        let out = ex.handle_command(
+            cmd(
+                "m-r",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 1_000 },
+            ),
+            0,
+        );
+        assert_eq!(out.disposition, Some(Disposition::Accepted));
+        let out = ex.connections("web", 0, 1);
+        assert_eq!(event_kinds(&out), [EventKind::SourceDrained]);
+
+        // Fill the dedupe map exactly to the cap with other migrations.
+        for i in 0..MAX_COMPLETED_DEDUPE_ENTRIES - 1 {
+            complete_fence(&mut ex, &format!("filler{i}"), "api");
+        }
+        assert_eq!(ex.completed_dedupe_len(), MAX_COMPLETED_DEDUPE_ENTRIES);
+
+        // Delivering the restore records the absent StopSource entry,
+        // which pushes the map past the cap and triggers an eviction.
+        // The restore is dispatched before that recording, so m-r is
+        // in flight and its older drain entry is protected: a filler
+        // is evicted instead and the map stays at the cap. (Recording
+        // before dispatch would evict m-r's drain entry, the oldest.)
+        let out = ex.handle_command(cmd("m-r", "web", MigrationStep::RestoreSourceTargets), 2);
+        assert_eq!(out.disposition, Some(Disposition::Accepted));
+        assert_eq!(ex.completed_dedupe_len(), MAX_COMPLETED_DEDUPE_ENTRIES);
+
+        // A late duplicate drain is still a duplicate with its real
+        // completion event re-reported, not re-executed (or queued
+        // behind the restore) on the restored source.
+        let out = ex.handle_command(
+            cmd(
+                "m-r",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 1_000 },
+            ),
+            3,
+        );
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+        assert_eq!(event_kinds(&out), [EventKind::SourceDrained]);
+
+        // The evicted entry was the oldest filler, not m-r's drain.
+        let out = ex.handle_command(cmd("filler0", "api", MigrationStep::FenceSource), 4);
+        assert_eq!(out.disposition, Some(Disposition::Accepted));
+    }
+
+    #[test]
     fn stale_reports_are_ignored() {
         let mut ex = MigrationExecutor::new();
         // No outstanding step at all.
