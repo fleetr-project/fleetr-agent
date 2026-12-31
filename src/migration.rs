@@ -46,7 +46,12 @@
 //!   still open reports `DrainTimeout` (the executor never stops the
 //!   source on expiry by itself; the planner decides). A restore cancels
 //!   the drain, so a stale deadline afterwards reports nothing and can
-//!   never stop a restored source.
+//!   never stop a restored source. A restore also supersedes the same
+//!   migration's drain and stop entirely: a queued drain/stop is
+//!   dropped, and a stale or late first delivery of either after the
+//!   restore is acknowledged as a duplicate with no action (the planner
+//!   never emits them after `RestoreSourceTargets`; `Aborted` is
+//!   terminal).
 //!
 //! Reports that do not match the Pod's outstanding step are stale and
 //! ignored.
@@ -304,9 +309,10 @@ struct PodState {
 pub struct MigrationExecutor {
     pods: BTreeMap<String, PodState>,
     /// Completed (migration, step) -> the event to re-report on a
-    /// duplicate delivery. `None` for a drain cancelled by a restore:
-    /// a duplicate drain is acknowledged but reports neither drained
-    /// nor timeout, since neither happened.
+    /// duplicate delivery. `None` for a drain/stop superseded by a
+    /// restore (cancelled, dropped from the queue, or not yet
+    /// delivered): a duplicate is acknowledged but reports no event,
+    /// since the step never ran.
     completed: BTreeMap<(String, StepKind), Option<EventKind>>,
 }
 
@@ -353,29 +359,35 @@ impl MigrationExecutor {
                 ..Outcome::default()
             };
         }
-        // Restore cancels its own migration's in-progress drain instead
-        // of queueing behind it.
+        // Restore supersedes its own migration's drain and stop: the
+        // planner never emits them after RestoreSourceTargets (Aborted
+        // is terminal), so any later delivery is a stale duplicate.
+        // Record both steps as completed-with-no-event (preserving a
+        // real completion event if one already happened) so dropped
+        // queued steps and late first deliveries alike are acknowledged
+        // as Duplicate instead of acting on the restored source.
         if kind == StepKind::RestoreSourceTargets {
+            self.completed
+                .entry((command.migration.clone(), StepKind::DrainSource))
+                .or_insert(None);
+            self.completed
+                .entry((command.migration.clone(), StepKind::StopSource))
+                .or_insert(None);
+            // Cancel an in-progress drain of the same migration instead
+            // of queueing behind it, and drop a queued drain/stop of the
+            // same migration (queued behind any outstanding step) so it
+            // never dispatches onto the restored source.
             if let Some(active) = &pod.active {
                 if active.migration == command.migration
                     && active.step.kind() == StepKind::DrainSource
                 {
                     pod.active = None;
-                    self.completed
-                        .insert((command.migration.clone(), StepKind::DrainSource), None);
-                    // A queued stop/drain of the same migration would
-                    // act on the restored source; drop it. (The planner
-                    // emits StopSource only after drain completes, so
-                    // this is defence against stale deliveries.)
-                    pod.queue.retain(|q| {
-                        !(q.migration == command.migration
-                            && matches!(
-                                q.step.kind(),
-                                StepKind::StopSource | StepKind::DrainSource
-                            ))
-                    });
                 }
             }
+            pod.queue.retain(|q| {
+                !(q.migration == command.migration
+                    && matches!(q.step.kind(), StepKind::StopSource | StepKind::DrainSource))
+            });
         }
         let pod = self.pods.entry(command.pod.clone()).or_default();
         if pod.active.is_none() {
@@ -838,6 +850,96 @@ mod tests {
         let out = ex.report("web", Report::TargetsRestored, 3);
         assert!(out.actions.is_empty());
         assert_eq!(ex.outstanding("web"), None);
+    }
+
+    #[test]
+    fn stale_stop_redelivered_after_restore_completes_is_duplicate() {
+        let mut ex = MigrationExecutor::new();
+        ex.handle_command(
+            cmd(
+                "m1",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 1_000 },
+            ),
+            0,
+        );
+        // Stop queued behind the drain, then restore cancels the drain
+        // and drops the queued stop.
+        ex.handle_command(cmd("m1", "web", MigrationStep::StopSource), 1);
+        ex.handle_command(cmd("m1", "web", MigrationStep::RestoreSourceTargets), 2);
+        ex.report("web", Report::TargetsRestored, 3);
+
+        // A delayed duplicate of the dropped stop must not stop the
+        // restored source.
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::StopSource), 4);
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+        assert!(out.events.is_empty());
+        assert_eq!(ex.outstanding("web"), None);
+    }
+
+    #[test]
+    fn late_first_stop_and_drain_after_restore_are_duplicates() {
+        let mut ex = MigrationExecutor::new();
+        // Restore lands before any drain/stop delivery for m1 (abort
+        // before the drain step was delivered).
+        ex.handle_command(cmd("m1", "web", MigrationStep::RestoreSourceTargets), 0);
+        ex.report("web", Report::TargetsRestored, 1);
+
+        // First deliveries arriving only now are stale: the planner
+        // never emits them after a restore (Aborted is terminal).
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::StopSource), 2);
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+        let out = ex.handle_command(
+            cmd(
+                "m1",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 1_000 },
+            ),
+            3,
+        );
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+        assert_eq!(ex.outstanding("web"), None);
+    }
+
+    #[test]
+    fn restore_drops_queued_drain_behind_unrelated_step() {
+        let mut ex = MigrationExecutor::new();
+        // Unrelated step outstanding; m1's drain queues behind it.
+        ex.handle_command(cmd("m2", "web", MigrationStep::StartTarget), 0);
+        let out = ex.handle_command(
+            cmd(
+                "m1",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 1_000 },
+            ),
+            1,
+        );
+        assert_eq!(out.disposition, Some(Disposition::Queued));
+        // Restore queues behind the unrelated step, but the queued
+        // drain must be dropped, not dispatched ahead of it.
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::RestoreSourceTargets), 2);
+        assert_eq!(out.disposition, Some(Disposition::Queued));
+
+        let out = ex.report("web", Report::TargetStarted, 3);
+        assert_eq!(action_kinds(&out), [ActionKind::RestoreTargets]);
+        let out = ex.report("web", Report::TargetsRestored, 4);
+        assert!(out.actions.is_empty());
+        assert_eq!(ex.outstanding("web"), None);
+
+        // And a stale re-delivery of the dropped drain stays a duplicate.
+        let out = ex.handle_command(
+            cmd(
+                "m1",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 1_000 },
+            ),
+            5,
+        );
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
     }
 
     #[test]
