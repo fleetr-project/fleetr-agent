@@ -4,6 +4,7 @@ pub mod backoff;
 pub mod conditions;
 pub mod lease;
 pub mod logseg;
+pub mod migration;
 pub mod net;
 pub mod probe;
 pub mod sync;
@@ -16,6 +17,10 @@ pub use conditions::{
 };
 pub use lease::LeaseRenewer;
 pub use logseg::{Caps, LogError, PodLogs, SegmentWriter};
+pub use migration::{
+    Action, ActionKind, Disposition, Event, EventKind, LeaseProof, MigrationCommand,
+    MigrationExecutor, MigrationStep, Outcome, Report, StepKind,
+};
 pub use net::PodNetwork;
 pub use probe::{
     ExecExecutor, ExecProbeRunner, NetProbeRunner, ProbeConfig, ProbeOutcome, ProbeResult,

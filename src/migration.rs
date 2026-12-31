@@ -1,0 +1,881 @@
+//! Migration executor commands: the sans-IO half of the live-migration
+//! executor (fleetr-agent#57).
+//!
+//! The stage planners in `fleetr-migrate` (`docs/live-migration.md` there)
+//! emit commands and consume events; this state machine sits between them
+//! and the integration binary. It does no I/O and reads no clock: logical
+//! time (`now_ms`), lease state and connection counts are inputs, and the
+//! effects to perform come back as plain-data [`Action`]s. Actually
+//! stopping/starting containers and switching Service/Ingress targets is
+//! the integration binary's job; it reports the outcomes back through
+//! [`MigrationExecutor::report`], [`MigrationExecutor::connections`] and
+//! [`MigrationExecutor::tick`].
+//!
+//! The executor contract this implements:
+//!
+//! - **Serialized per Pod.** At most one command per Pod is outstanding.
+//!   A command that arrives while another is outstanding for the same Pod
+//!   is *queued* (FIFO) and dispatched only when the outstanding one
+//!   completes, so e.g. `ResumeSource` can never interleave with an
+//!   in-flight `FenceSource`. Commands for different Pods proceed
+//!   independently. The one exception is `RestoreSourceTargets` for the
+//!   migration whose `DrainSource` is outstanding: it *cancels* the drain
+//!   (deadline cleared, source resumes) and is dispatched immediately
+//!   instead of queueing behind a drain that may run to its timeout.
+//! - **Deduped by (migration, step).** The planners re-emit their
+//!   outstanding command on `Tick`, so a duplicate delivery is
+//!   acknowledged ([`Disposition::Duplicate`]) without new actions. A
+//!   duplicate of a *completed* step re-reports its completion event (the
+//!   first report may have been lost); a duplicate of an outstanding or
+//!   queued step reports nothing yet. In particular a duplicate
+//!   `DrainSource` never restarts the drain or resets its deadline: the
+//!   timeout runs from the first delivery that landed. Each step kind
+//!   occurs at most once per migration in both stage planners, so the
+//!   step kind is the dedupe key.
+//! - **`SourceFenced` is proof-gated.** It is reported only when the
+//!   source writer is provably stopped: the agent acknowledged stopping
+//!   it ([`Report::WriterStopped`]), or the Node lease expired *and*
+//!   self-fencing is confirmed to have stopped the writer before expiry
+//!   ([`LeaseProof`], supplied to [`MigrationExecutor::tick`]). A fence
+//!   that was merely requested, or any amount of elapsed time, reports
+//!   nothing.
+//! - **Drain.** `DrainSource { timeout_ms }` sets a deadline
+//!   `timeout_ms` after the delivery that landed (after dispatch, if it
+//!   queued). Connections reaching zero strictly before the deadline
+//!   report `SourceDrained`; reaching the deadline with connections
+//!   still open reports `DrainTimeout` (the executor never stops the
+//!   source on expiry by itself; the planner decides). A restore cancels
+//!   the drain, so a stale deadline afterwards reports nothing and can
+//!   never stop a restored source.
+//!
+//! Reports that do not match the Pod's outstanding step are stale and
+//! ignored.
+//!
+//! shortcut: dedupe state (completed steps) is in-memory only and grows
+//! with the number of migrations this agent has executed; revisit when
+//! the controller persists migration state, since a restarted executor
+//! must resume dedupe rather than restart it.
+
+use std::collections::{BTreeMap, VecDeque};
+
+/// One migration step a planner can ask this agent to execute. The step
+/// kind (see [`MigrationStep::kind`]) is the dedupe key together with
+/// the migration id; payloads such as the drain timeout do not make a
+/// re-delivery a new step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationStep {
+    /// Stop the source Pod's writer and prove it (stage 1 cutover).
+    FenceSource,
+    /// Resume the source writer after a rollback. Serialized against any
+    /// in-flight fence for the same Pod.
+    ResumeSource,
+    /// Start the Pod on the target Node.
+    StartTarget,
+    /// Stop the target Pod (abort before the switch, or a failed target
+    /// that must be confirmed not running).
+    StopTarget,
+    /// Stop the source Pod (after cutover, drain, or drain timeout).
+    StopSource,
+    /// Stop accepting new connections on the source and drain existing
+    /// ones within `timeout_ms` (stage 2).
+    DrainSource { timeout_ms: u64 },
+    /// Point Service/Ingress targets back at the source Pod. Cancels an
+    /// in-progress drain of the same migration: the source resumes
+    /// accepting new connections and its drain deadline is cleared.
+    RestoreSourceTargets,
+}
+
+/// The kind of a [`MigrationStep`], without payloads: half of the dedupe
+/// key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StepKind {
+    FenceSource,
+    ResumeSource,
+    StartTarget,
+    StopTarget,
+    StopSource,
+    DrainSource,
+    RestoreSourceTargets,
+}
+
+impl MigrationStep {
+    pub fn kind(self) -> StepKind {
+        match self {
+            MigrationStep::FenceSource => StepKind::FenceSource,
+            MigrationStep::ResumeSource => StepKind::ResumeSource,
+            MigrationStep::StartTarget => StepKind::StartTarget,
+            MigrationStep::StopTarget => StepKind::StopTarget,
+            MigrationStep::StopSource => StepKind::StopSource,
+            MigrationStep::DrainSource { .. } => StepKind::DrainSource,
+            MigrationStep::RestoreSourceTargets => StepKind::RestoreSourceTargets,
+        }
+    }
+}
+
+/// A planner command delivered to this agent. `migration` identifies the
+/// migration (dedupe is per migration and step); `pod` is the Pod the
+/// step acts on (serialization is per Pod).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationCommand {
+    pub migration: String,
+    pub pod: String,
+    pub step: MigrationStep,
+}
+
+impl MigrationCommand {
+    pub fn new(migration: &str, pod: &str, step: MigrationStep) -> Self {
+        Self {
+            migration: migration.to_string(),
+            pod: pod.to_string(),
+            step,
+        }
+    }
+}
+
+/// How a delivered command was handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disposition {
+    /// Dispatched now: its action is in the outcome.
+    Accepted,
+    /// Another command for the same Pod is outstanding; this one is
+    /// queued FIFO and dispatched when the outstanding one completes.
+    Queued,
+    /// This (migration, step) was already seen: acknowledged without
+    /// re-executing. If the step already completed, its completion event
+    /// is re-reported in the outcome.
+    Duplicate,
+}
+
+/// An effect for the integration binary to perform. Plain data: the
+/// binary stops/starts the named Pod's containers or switches targets,
+/// then reports the outcome back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Action {
+    pub migration: String,
+    pub pod: String,
+    pub kind: ActionKind,
+}
+
+/// The effect an [`Action`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    /// Stop the source writer. Report [`Report::WriterStopped`] only
+    /// once it is provably stopped.
+    StopWriter,
+    /// Resume the source writer after a rollback.
+    ResumeWriter,
+    /// Start the target Pod.
+    StartTarget,
+    /// Stop the target Pod.
+    StopTarget,
+    /// Stop the source Pod.
+    StopSource,
+    /// Begin draining the source: no new connections, existing ones
+    /// finish by `deadline_ms` or the drain times out. The deadline is
+    /// owned by this state machine; the binary only reports connection
+    /// counts.
+    BeginDrain { deadline_ms: u64 },
+    /// Point Service/Ingress targets back at the source Pod; it resumes
+    /// accepting new connections.
+    RestoreTargets,
+}
+
+/// An event to report to the planner, with the narrow meanings
+/// `fleetr-migrate/docs/live-migration.md` defines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub migration: String,
+    pub pod: String,
+    pub kind: EventKind,
+}
+
+/// The kind of an [`Event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// The source writer is provably stopped (stop acknowledged, or
+    /// lease expired with self-fencing confirmed). Never reported on a
+    /// timeout alone.
+    SourceFenced,
+    /// The source writer resumed after a rollback.
+    SourceResumed,
+    /// The target Pod is running.
+    TargetStarted,
+    /// The target Pod is confirmed not running.
+    TargetStopped,
+    /// The source Pod is stopped.
+    SourceStopped,
+    /// The source drained: connections reached zero before the deadline.
+    SourceDrained,
+    /// The drain deadline elapsed with connections still open. This
+    /// never stops the source by itself; the planner decides.
+    DrainTimeout,
+    /// Service/Ingress targets point at the source Pod again.
+    SourceTargetsRestored,
+}
+
+/// An outcome the integration binary reports back for an action it
+/// performed. A report completes the Pod's outstanding step only if it
+/// matches that step; anything else is stale and ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Report {
+    /// The source writer is provably stopped (the agent stopped it and
+    /// confirmed it). Completes `FenceSource`.
+    WriterStopped,
+    /// The source writer is running again. Completes `ResumeSource`.
+    WriterResumed,
+    /// The target Pod is running. Completes `StartTarget`.
+    TargetStarted,
+    /// The target Pod is confirmed not running. Completes `StopTarget`.
+    TargetStopped,
+    /// The source Pod is stopped. Completes `StopSource`.
+    SourceStopped,
+    /// Targets point at the source again. Completes
+    /// `RestoreSourceTargets`.
+    TargetsRestored,
+}
+
+impl Report {
+    /// The step kind this report completes, and the event it reports.
+    fn completes(self) -> (StepKind, EventKind) {
+        match self {
+            Report::WriterStopped => (StepKind::FenceSource, EventKind::SourceFenced),
+            Report::WriterResumed => (StepKind::ResumeSource, EventKind::SourceResumed),
+            Report::TargetStarted => (StepKind::StartTarget, EventKind::TargetStarted),
+            Report::TargetStopped => (StepKind::StopTarget, EventKind::TargetStopped),
+            Report::SourceStopped => (StepKind::StopSource, EventKind::SourceStopped),
+            Report::TargetsRestored => (
+                StepKind::RestoreSourceTargets,
+                EventKind::SourceTargetsRestored,
+            ),
+        }
+    }
+}
+
+/// Lease state as fencing proof, supplied by the caller on each tick.
+/// `SourceFenced` may be reported from lease state only when the lease
+/// has expired *and* self-fencing is confirmed to have stopped the
+/// writer before expiry; expiry alone (or elapsed time alone) is not
+/// proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LeaseProof {
+    /// The source Node's lease has expired.
+    pub expired: bool,
+    /// Self-fencing is confirmed: the agent stopped the writer before
+    /// the lease expired (see [`crate::lease`]).
+    pub self_fencing_confirmed: bool,
+}
+
+impl LeaseProof {
+    fn proves_fenced(self) -> bool {
+        self.expired && self.self_fencing_confirmed
+    }
+}
+
+/// What one call into the executor produced: how a delivered command was
+/// handled (`None` for reports, connection counts and ticks), the
+/// actions for the integration binary to perform, and the events to
+/// report to the planner.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Outcome {
+    pub disposition: Option<Disposition>,
+    pub actions: Vec<Action>,
+    pub events: Vec<Event>,
+}
+
+/// The outstanding step for one Pod.
+#[derive(Debug, Clone)]
+struct Active {
+    migration: String,
+    step: MigrationStep,
+    /// Drain deadline; set only while a drain is outstanding.
+    drain_deadline_ms: Option<u64>,
+}
+
+/// Per-Pod serialization state.
+#[derive(Debug, Default)]
+struct PodState {
+    active: Option<Active>,
+    queue: VecDeque<MigrationCommand>,
+}
+
+/// The migration executor state machine. One per agent; it tracks every
+/// Pod this agent is executing migration steps for.
+#[derive(Debug, Default)]
+pub struct MigrationExecutor {
+    pods: BTreeMap<String, PodState>,
+    /// Completed (migration, step) -> the event to re-report on a
+    /// duplicate delivery. `None` for a drain cancelled by a restore:
+    /// a duplicate drain is acknowledged but reports neither drained
+    /// nor timeout, since neither happened.
+    completed: BTreeMap<(String, StepKind), Option<EventKind>>,
+}
+
+impl MigrationExecutor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Deliver a planner command at logical time `now_ms`.
+    pub fn handle_command(&mut self, command: MigrationCommand, now_ms: u64) -> Outcome {
+        let kind = command.step.kind();
+        let key = (command.migration.clone(), kind);
+        if let Some(event) = self.completed.get(&key) {
+            // Already done (or cancelled): acknowledge without
+            // re-executing, re-reporting the completion event in case
+            // the first report was lost.
+            let mut outcome = Outcome {
+                disposition: Some(Disposition::Duplicate),
+                ..Outcome::default()
+            };
+            if let Some(event) = event {
+                outcome.events.push(Event {
+                    migration: command.migration,
+                    pod: command.pod,
+                    kind: *event,
+                });
+            }
+            return outcome;
+        }
+        let pod = self.pods.entry(command.pod.clone()).or_default();
+        let already_seen = pod
+            .active
+            .as_ref()
+            .is_some_and(|a| a.migration == command.migration && a.step.kind() == kind)
+            || pod
+                .queue
+                .iter()
+                .any(|q| q.migration == command.migration && q.step.kind() == kind);
+        if already_seen {
+            // Outstanding or queued: acknowledge, do not re-execute, and
+            // in particular do not reset a drain deadline.
+            return Outcome {
+                disposition: Some(Disposition::Duplicate),
+                ..Outcome::default()
+            };
+        }
+        // Restore cancels its own migration's in-progress drain instead
+        // of queueing behind it.
+        if kind == StepKind::RestoreSourceTargets {
+            if let Some(active) = &pod.active {
+                if active.migration == command.migration
+                    && active.step.kind() == StepKind::DrainSource
+                {
+                    pod.active = None;
+                    self.completed
+                        .insert((command.migration.clone(), StepKind::DrainSource), None);
+                    // A queued stop/drain of the same migration would
+                    // act on the restored source; drop it. (The planner
+                    // emits StopSource only after drain completes, so
+                    // this is defence against stale deliveries.)
+                    pod.queue.retain(|q| {
+                        !(q.migration == command.migration
+                            && matches!(
+                                q.step.kind(),
+                                StepKind::StopSource | StepKind::DrainSource
+                            ))
+                    });
+                }
+            }
+        }
+        let pod = self.pods.entry(command.pod.clone()).or_default();
+        if pod.active.is_none() {
+            let mut outcome = Outcome {
+                disposition: Some(Disposition::Accepted),
+                ..Outcome::default()
+            };
+            self.dispatch(command, now_ms, &mut outcome);
+            outcome
+        } else {
+            pod.queue.push_back(command);
+            Outcome {
+                disposition: Some(Disposition::Queued),
+                ..Outcome::default()
+            }
+        }
+    }
+
+    /// Report the outcome of an action for `pod` at `now_ms`. Completes
+    /// the outstanding step if the report matches it, then dispatches
+    /// the next queued command for the Pod, if any.
+    pub fn report(&mut self, pod: &str, report: Report, now_ms: u64) -> Outcome {
+        let (step_kind, event_kind) = report.completes();
+        let mut outcome = Outcome::default();
+        let matches = self
+            .pods
+            .get(pod)
+            .and_then(|p| p.active.as_ref())
+            .is_some_and(|a| a.step.kind() == step_kind);
+        if matches {
+            self.complete_active(pod, Some(event_kind), now_ms, &mut outcome);
+        }
+        outcome
+    }
+
+    /// Report the source Pod's open connection count at `now_ms`. While
+    /// a drain is outstanding, zero connections strictly before the
+    /// deadline report `SourceDrained`; at or after the deadline the
+    /// drain has timed out instead.
+    pub fn connections(&mut self, pod: &str, open: u64, now_ms: u64) -> Outcome {
+        let mut outcome = Outcome::default();
+        let deadline = self
+            .pods
+            .get(pod)
+            .and_then(|p| p.active.as_ref())
+            .and_then(|a| a.drain_deadline_ms);
+        if let Some(deadline) = deadline {
+            if now_ms >= deadline {
+                self.complete_active(pod, Some(EventKind::DrainTimeout), now_ms, &mut outcome);
+            } else if open == 0 {
+                self.complete_active(pod, Some(EventKind::SourceDrained), now_ms, &mut outcome);
+            }
+        }
+        outcome
+    }
+
+    /// Periodic wakeup at `now_ms` with the current lease state: reports
+    /// `SourceFenced` for an outstanding fence the lease state proves,
+    /// and `DrainTimeout` for a drain whose deadline has elapsed.
+    /// Elapsed time alone never fences.
+    pub fn tick(&mut self, now_ms: u64, lease: LeaseProof) -> Outcome {
+        let mut outcome = Outcome::default();
+        // Collect first: completing a step dispatches queued commands,
+        // which must not be re-examined by this same tick.
+        let mut completions: Vec<(String, EventKind)> = Vec::new();
+        for (pod, state) in &self.pods {
+            if let Some(active) = &state.active {
+                match active.step.kind() {
+                    StepKind::FenceSource if lease.proves_fenced() => {
+                        completions.push((pod.clone(), EventKind::SourceFenced));
+                    }
+                    StepKind::DrainSource
+                        if active
+                            .drain_deadline_ms
+                            .is_some_and(|deadline| now_ms >= deadline) =>
+                    {
+                        completions.push((pod.clone(), EventKind::DrainTimeout));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (pod, event) in completions {
+            self.complete_active(&pod, Some(event), now_ms, &mut outcome);
+        }
+        outcome
+    }
+
+    /// The step currently outstanding for `pod`, if any.
+    pub fn outstanding(&self, pod: &str) -> Option<MigrationStep> {
+        self.pods
+            .get(pod)
+            .and_then(|p| p.active.as_ref())
+            .map(|a| a.step)
+    }
+
+    /// Make `command` the Pod's outstanding step and emit its action.
+    fn dispatch(&mut self, command: MigrationCommand, now_ms: u64, outcome: &mut Outcome) {
+        let (kind, drain_deadline_ms) = match command.step {
+            MigrationStep::FenceSource => (ActionKind::StopWriter, None),
+            MigrationStep::ResumeSource => (ActionKind::ResumeWriter, None),
+            MigrationStep::StartTarget => (ActionKind::StartTarget, None),
+            MigrationStep::StopTarget => (ActionKind::StopTarget, None),
+            MigrationStep::StopSource => (ActionKind::StopSource, None),
+            MigrationStep::DrainSource { timeout_ms } => {
+                let deadline = now_ms.saturating_add(timeout_ms);
+                (
+                    ActionKind::BeginDrain {
+                        deadline_ms: deadline,
+                    },
+                    Some(deadline),
+                )
+            }
+            MigrationStep::RestoreSourceTargets => (ActionKind::RestoreTargets, None),
+        };
+        outcome.actions.push(Action {
+            migration: command.migration.clone(),
+            pod: command.pod.clone(),
+            kind,
+        });
+        let pod = self.pods.entry(command.pod).or_default();
+        debug_assert!(pod.active.is_none());
+        pod.active = Some(Active {
+            migration: command.migration,
+            step: command.step,
+            drain_deadline_ms,
+        });
+    }
+
+    /// Complete the Pod's outstanding step, report `event` (if any),
+    /// record the step as completed for dedupe, and dispatch the next
+    /// queued command for the Pod.
+    fn complete_active(
+        &mut self,
+        pod: &str,
+        event: Option<EventKind>,
+        now_ms: u64,
+        outcome: &mut Outcome,
+    ) {
+        let Some(state) = self.pods.get_mut(pod) else {
+            return;
+        };
+        let Some(active) = state.active.take() else {
+            return;
+        };
+        self.completed
+            .insert((active.migration.clone(), active.step.kind()), event);
+        if let Some(event) = event {
+            outcome.events.push(Event {
+                migration: active.migration,
+                pod: pod.to_string(),
+                kind: event,
+            });
+        }
+        if let Some(next) = self
+            .pods
+            .get_mut(pod)
+            .and_then(|state| state.queue.pop_front())
+        {
+            self.dispatch(next, now_ms, outcome);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(migration: &str, pod: &str, step: MigrationStep) -> MigrationCommand {
+        MigrationCommand::new(migration, pod, step)
+    }
+
+    fn action_kinds(outcome: &Outcome) -> Vec<ActionKind> {
+        outcome.actions.iter().map(|a| a.kind).collect()
+    }
+
+    fn event_kinds(outcome: &Outcome) -> Vec<EventKind> {
+        outcome.events.iter().map(|e| e.kind).collect()
+    }
+
+    #[test]
+    fn fence_reports_fenced_only_on_stop_acknowledgement() {
+        let mut ex = MigrationExecutor::new();
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::FenceSource), 0);
+        assert_eq!(out.disposition, Some(Disposition::Accepted));
+        assert_eq!(action_kinds(&out), [ActionKind::StopWriter]);
+        assert!(out.events.is_empty(), "requested is not fenced");
+
+        // Elapsed time alone never fences, however long.
+        let out = ex.tick(1_000_000, LeaseProof::default());
+        assert!(out.events.is_empty());
+        assert_eq!(ex.outstanding("web"), Some(MigrationStep::FenceSource));
+
+        let out = ex.report("web", Report::WriterStopped, 1_000_001);
+        assert_eq!(event_kinds(&out), [EventKind::SourceFenced]);
+        assert_eq!(ex.outstanding("web"), None);
+    }
+
+    #[test]
+    fn fence_reports_fenced_on_lease_expiry_with_self_fencing_only() {
+        let mut ex = MigrationExecutor::new();
+        ex.handle_command(cmd("m1", "web", MigrationStep::FenceSource), 0);
+
+        // Expired but self-fencing unconfirmed: not proof.
+        let out = ex.tick(
+            10_000,
+            LeaseProof {
+                expired: true,
+                self_fencing_confirmed: false,
+            },
+        );
+        assert!(out.events.is_empty(), "expiry alone is not proof");
+
+        // Self-fencing confirmed but lease not expired: not proof either.
+        let out = ex.tick(
+            10_000,
+            LeaseProof {
+                expired: false,
+                self_fencing_confirmed: true,
+            },
+        );
+        assert!(out.events.is_empty());
+
+        let out = ex.tick(
+            10_000,
+            LeaseProof {
+                expired: true,
+                self_fencing_confirmed: true,
+            },
+        );
+        assert_eq!(event_kinds(&out), [EventKind::SourceFenced]);
+    }
+
+    #[test]
+    fn duplicate_fence_acks_without_reexecuting_and_rereports_when_done() {
+        let mut ex = MigrationExecutor::new();
+        ex.handle_command(cmd("m1", "web", MigrationStep::FenceSource), 0);
+
+        // Duplicate while outstanding: ack, no second StopWriter, no event.
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::FenceSource), 5);
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+        assert!(out.events.is_empty());
+
+        ex.report("web", Report::WriterStopped, 10);
+        // Delayed duplicate after completion: ack and re-report, still
+        // no re-execution.
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::FenceSource), 20);
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+        assert_eq!(event_kinds(&out), [EventKind::SourceFenced]);
+    }
+
+    #[test]
+    fn commands_for_one_pod_are_serialized_fifo() {
+        let mut ex = MigrationExecutor::new();
+        ex.handle_command(cmd("m1", "web", MigrationStep::FenceSource), 0);
+        // Resume arrives while the fence is in flight: queued, not
+        // interleaved.
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::ResumeSource), 1);
+        assert_eq!(out.disposition, Some(Disposition::Queued));
+        assert!(out.actions.is_empty());
+        // A duplicate of the queued step is deduped too.
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::ResumeSource), 2);
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+
+        // Fence completes: resume is dispatched in the same outcome.
+        let out = ex.report("web", Report::WriterStopped, 3);
+        assert_eq!(event_kinds(&out), [EventKind::SourceFenced]);
+        assert_eq!(action_kinds(&out), [ActionKind::ResumeWriter]);
+
+        let out = ex.report("web", Report::WriterResumed, 4);
+        assert_eq!(event_kinds(&out), [EventKind::SourceResumed]);
+        assert_eq!(ex.outstanding("web"), None);
+    }
+
+    #[test]
+    fn two_pods_proceed_independently() {
+        let mut ex = MigrationExecutor::new();
+        ex.handle_command(cmd("m1", "web", MigrationStep::FenceSource), 0);
+        // A different Pod is not blocked by web's outstanding fence, and
+        // the same step kind under a different migration is not a dup.
+        let out = ex.handle_command(cmd("m2", "api", MigrationStep::FenceSource), 0);
+        assert_eq!(out.disposition, Some(Disposition::Accepted));
+        assert_eq!(action_kinds(&out), [ActionKind::StopWriter]);
+
+        // Completing api leaves web outstanding.
+        let out = ex.report("api", Report::WriterStopped, 1);
+        assert_eq!(event_kinds(&out), [EventKind::SourceFenced]);
+        assert_eq!(out.events[0].pod, "api");
+        assert_eq!(ex.outstanding("web"), Some(MigrationStep::FenceSource));
+        assert_eq!(ex.outstanding("api"), None);
+    }
+
+    #[test]
+    fn second_migration_for_same_pod_queues_behind_first() {
+        let mut ex = MigrationExecutor::new();
+        ex.handle_command(cmd("m1", "web", MigrationStep::StartTarget), 0);
+        let out = ex.handle_command(cmd("m2", "web", MigrationStep::StartTarget), 0);
+        assert_eq!(out.disposition, Some(Disposition::Queued));
+        let out = ex.report("web", Report::TargetStarted, 1);
+        assert_eq!(event_kinds(&out), [EventKind::TargetStarted]);
+        assert_eq!(out.actions[0].migration, "m2");
+    }
+
+    #[test]
+    fn drain_reports_drained_when_connections_reach_zero_before_deadline() {
+        let mut ex = MigrationExecutor::new();
+        let out = ex.handle_command(
+            cmd(
+                "m1",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 1_000 },
+            ),
+            100,
+        );
+        assert_eq!(
+            action_kinds(&out),
+            [ActionKind::BeginDrain { deadline_ms: 1_100 }]
+        );
+        let out = ex.connections("web", 3, 500);
+        assert!(out.events.is_empty());
+        let out = ex.connections("web", 0, 1_099);
+        assert_eq!(event_kinds(&out), [EventKind::SourceDrained]);
+        // No timeout afterwards.
+        assert!(ex.tick(5_000, LeaseProof::default()).events.is_empty());
+    }
+
+    #[test]
+    fn duplicate_drain_does_not_reset_the_deadline() {
+        let mut ex = MigrationExecutor::new();
+        ex.handle_command(
+            cmd(
+                "m1",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 1_000 },
+            ),
+            0,
+        );
+        // Re-delivery (even with a different timeout) is a duplicate:
+        // no new BeginDrain, deadline still 1_000 from first delivery.
+        let out = ex.handle_command(
+            cmd(
+                "m1",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 9_999 },
+            ),
+            900,
+        );
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+
+        assert!(ex.tick(999, LeaseProof::default()).events.is_empty());
+        let out = ex.tick(1_000, LeaseProof::default());
+        assert_eq!(event_kinds(&out), [EventKind::DrainTimeout]);
+        // Duplicate after completion re-reports the timeout.
+        let out = ex.handle_command(
+            cmd(
+                "m1",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 1_000 },
+            ),
+            2_000,
+        );
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert_eq!(event_kinds(&out), [EventKind::DrainTimeout]);
+        assert!(out.actions.is_empty());
+    }
+
+    #[test]
+    fn drain_deadline_runs_from_dispatch_not_enqueue() {
+        let mut ex = MigrationExecutor::new();
+        ex.handle_command(cmd("m1", "web", MigrationStep::StartTarget), 0);
+        let out = ex.handle_command(
+            cmd("m1", "web", MigrationStep::DrainSource { timeout_ms: 100 }),
+            0,
+        );
+        assert_eq!(out.disposition, Some(Disposition::Queued));
+        // Dispatched at t=500, so the deadline is 600, not 100.
+        let out = ex.report("web", Report::TargetStarted, 500);
+        assert_eq!(
+            action_kinds(&out),
+            [ActionKind::BeginDrain { deadline_ms: 600 }]
+        );
+        assert!(ex.tick(599, LeaseProof::default()).events.is_empty());
+        assert_eq!(
+            event_kinds(&ex.tick(600, LeaseProof::default())),
+            [EventKind::DrainTimeout]
+        );
+    }
+
+    #[test]
+    fn connections_reaching_zero_at_deadline_report_timeout_not_drained() {
+        let mut ex = MigrationExecutor::new();
+        ex.handle_command(
+            cmd("m1", "web", MigrationStep::DrainSource { timeout_ms: 100 }),
+            0,
+        );
+        let out = ex.connections("web", 0, 100);
+        assert_eq!(event_kinds(&out), [EventKind::DrainTimeout]);
+    }
+
+    #[test]
+    fn restore_cancels_drain_and_stale_timeout_is_ignored() {
+        let mut ex = MigrationExecutor::new();
+        ex.handle_command(
+            cmd(
+                "m1",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 1_000 },
+            ),
+            0,
+        );
+        // Restore does not queue behind the drain; it cancels it.
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::RestoreSourceTargets), 100);
+        assert_eq!(out.disposition, Some(Disposition::Accepted));
+        assert_eq!(action_kinds(&out), [ActionKind::RestoreTargets]);
+        assert!(out.events.is_empty(), "cancelled drain reports nothing");
+
+        let out = ex.report("web", Report::TargetsRestored, 110);
+        assert_eq!(event_kinds(&out), [EventKind::SourceTargetsRestored]);
+
+        // The stale deadline never fires, and connections hitting zero
+        // later report nothing either.
+        assert!(ex.tick(10_000, LeaseProof::default()).events.is_empty());
+        assert!(ex.connections("web", 0, 10_000).events.is_empty());
+
+        // A delayed duplicate drain is acked without re-draining the
+        // restored source and without a drained/timeout event.
+        let out = ex.handle_command(
+            cmd(
+                "m1",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 1_000 },
+            ),
+            10_001,
+        );
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+        assert!(out.events.is_empty());
+    }
+
+    #[test]
+    fn restore_drops_queued_stop_of_same_migration() {
+        let mut ex = MigrationExecutor::new();
+        ex.handle_command(
+            cmd(
+                "m1",
+                "web",
+                MigrationStep::DrainSource { timeout_ms: 1_000 },
+            ),
+            0,
+        );
+        // Stale queued stop behind the drain.
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::StopSource), 1);
+        assert_eq!(out.disposition, Some(Disposition::Queued));
+        ex.handle_command(cmd("m1", "web", MigrationStep::RestoreSourceTargets), 2);
+        // Restore completes: the queued stop must not dispatch onto the
+        // restored source.
+        let out = ex.report("web", Report::TargetsRestored, 3);
+        assert!(out.actions.is_empty());
+        assert_eq!(ex.outstanding("web"), None);
+    }
+
+    #[test]
+    fn start_and_stop_steps_report_their_events() {
+        let mut ex = MigrationExecutor::new();
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::StartTarget), 0);
+        assert_eq!(action_kinds(&out), [ActionKind::StartTarget]);
+        assert_eq!(
+            event_kinds(&ex.report("web", Report::TargetStarted, 1)),
+            [EventKind::TargetStarted]
+        );
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::StopSource), 2);
+        assert_eq!(action_kinds(&out), [ActionKind::StopSource]);
+        assert_eq!(
+            event_kinds(&ex.report("web", Report::SourceStopped, 3)),
+            [EventKind::SourceStopped]
+        );
+
+        let mut ex = MigrationExecutor::new();
+        let out = ex.handle_command(cmd("m1", "web", MigrationStep::StopTarget), 0);
+        assert_eq!(action_kinds(&out), [ActionKind::StopTarget]);
+        assert_eq!(
+            event_kinds(&ex.report("web", Report::TargetStopped, 1)),
+            [EventKind::TargetStopped]
+        );
+    }
+
+    #[test]
+    fn stale_reports_are_ignored() {
+        let mut ex = MigrationExecutor::new();
+        // No outstanding step at all.
+        assert!(ex.report("web", Report::WriterStopped, 0).events.is_empty());
+        ex.handle_command(cmd("m1", "web", MigrationStep::StartTarget), 0);
+        // Report for a different step than the outstanding one.
+        let out = ex.report("web", Report::WriterStopped, 1);
+        assert!(out.events.is_empty());
+        assert_eq!(ex.outstanding("web"), Some(MigrationStep::StartTarget));
+        // Connection counts with no drain outstanding do nothing.
+        assert!(ex.connections("web", 0, 1).events.is_empty());
+    }
+}
