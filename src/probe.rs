@@ -59,13 +59,15 @@
 //! Probes dial the Pod IP the runtime reports for the Pod's containers.
 //! `host_network` Pods (and containers adopted from before Pod networking
 //! existed, which report no Pod IP) are probed on `127.0.0.1` instead.
-// shortcut: probe state is keyed by the runtime-reported per-run
-// incarnation id (RunningContainer::incarnation), so a same-spec
-// container restarted under the same Pod uid between two ticks drops
-// the previous run's state and any result dispatched for it. The
-// remaining caller obligation is to fill a fresh incarnation per start
-// in the fleetr runtime listing; until it does, incarnation 0 (unknown)
-// keeps the old behaviour and such a restart stays indistinguishable.
+// Probe state is keyed by the runtime-reported per-run incarnation id
+// (RunningContainer::incarnation), so a same-spec container restarted
+// under the same Pod uid between two ticks drops the previous run's
+// state and any result dispatched for it. The fleetr binary's runtime
+// listing fills a fresh non-zero incarnation per start and persists it
+// across agent restarts (fleetr-project/fleetr#254); incarnation 0
+// means unknown (adopted, or recorded before incarnations existed) and
+// keeps the old behaviour, where such a restart stays
+// indistinguishable.
 
 use crate::backoff::RestartTracker;
 use crate::sync::{
@@ -188,7 +190,9 @@ pub trait ProbeRunner: Send + Sync {
 /// Executes an `Exec` probe command inside a container: the seam between
 /// this crate and the runtime's namespace-entry exec (fleetr-runtime#61),
 /// injected so this crate gains no fleetr-runtime dependency. The fleetr
-/// binary wiring the real runtime exec in is a follow-up.
+/// binary provides the implementation: its OCI runtime hands the agent
+/// an executor backed by the runtime's namespace-entry exec
+/// (fleetr-project/fleetr#256).
 ///
 /// `Ok` carries the command's exit code; `Err` carries the reason the
 /// command could not run to completion (timeout, container not running,
