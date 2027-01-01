@@ -18,8 +18,9 @@ pub use conditions::{
 pub use lease::LeaseRenewer;
 pub use logseg::{Caps, LogError, PodLogs, SegmentWriter};
 pub use migration::{
-    Action, ActionKind, Disposition, Event, EventKind, LeaseProof, MigrationCommand,
-    MigrationExecutor, MigrationStep, Outcome, Report, StepKind, MAX_COMPLETED_DEDUPE_ENTRIES,
+    Action, ActionKind, DedupeSnapshotError, Disposition, Event, EventKind, LeaseProof,
+    MigrationCommand, MigrationExecutor, MigrationStep, Outcome, Report, StepKind,
+    MAX_COMPLETED_DEDUPE_ENTRIES, MAX_DEDUPE_SNAPSHOT_BYTES,
 };
 pub use net::PodNetwork;
 pub use probe::{
