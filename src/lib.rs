@@ -1,6 +1,7 @@
 //! Node agent: pod sync loop, node lease renewal.
 
 pub mod backoff;
+pub mod cert;
 pub mod conditions;
 pub mod dedupe_store;
 pub mod lease;
@@ -11,6 +12,9 @@ pub mod probe;
 pub mod sync;
 
 pub use backoff::{plan_with_backoff, BackoffConfig, RestartTracker};
+// Pod leaf csr request/renew planner: when each Pod needs a certificate
+// requested or renewed, with failure backoff (see `cert` module docs).
+pub use cert::{LeafValidity, PodCertConfig, PodCertInput, PodCertPlanner, PodKey};
 pub use conditions::{
     parse_meminfo, Condition, ConditionConfig, ConditionMonitor, ConditionPublisher, DiskSample,
     DiskSignal, HostSampler, MemorySample, MemorySignal, NodeConditions, Observation,
