@@ -111,12 +111,14 @@ pub struct PodCertPlanner {
 
 impl PodCertPlanner {
     /// A planner with `cfg`, clamped so the renewal fraction lies in
-    /// `0..=1` and the backoff base is at least 1 ms (a zero base would
-    /// retry in a hot loop).
+    /// `0..=1`, the backoff base is at least 1 ms, and the backoff cap
+    /// never undercuts the base (a zero base or cap would retry in a
+    /// hot loop).
     pub fn new(mut cfg: PodCertConfig) -> Self {
         cfg.renew_remaining_den = cfg.renew_remaining_den.max(1);
         cfg.renew_remaining_num = cfg.renew_remaining_num.min(cfg.renew_remaining_den);
         cfg.backoff_base_ms = cfg.backoff_base_ms.max(1);
+        cfg.backoff_cap_ms = cfg.backoff_cap_ms.max(cfg.backoff_base_ms);
         PodCertPlanner {
             cfg,
             entries: BTreeMap::new(),
@@ -365,5 +367,19 @@ mod tests {
         // Base clamped to 1 ms instead of a zero-delay hot loop.
         p.record_failure(&key("web"), 0);
         assert_eq!(p.retry_at_ms(&key("web")), Some(1));
+
+        // Cap clamped up to the base: a zero cap must not defeat the
+        // base clamp and make the Pod due again immediately.
+        let mut p = PodCertPlanner::new(PodCertConfig {
+            backoff_base_ms: 100,
+            backoff_cap_ms: 0,
+            ..PodCertConfig::default()
+        });
+        p.record_failure(&key("web"), 1_000);
+        assert_eq!(p.retry_at_ms(&key("web")), Some(1_100));
+        let assigned = [input("web", None)];
+        assert!(p.plan(1_000, &assigned).is_empty());
+        assert!(p.plan(1_099, &assigned).is_empty());
+        assert_eq!(p.plan(1_100, &assigned), BTreeSet::from([key("web")]));
     }
 }
