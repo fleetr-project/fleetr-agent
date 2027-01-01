@@ -71,9 +71,21 @@
 //!   well over a hundred migrations' worth of steps), so no legitimate
 //!   re-delivery can arrive after its entry is gone.
 //!
-//! shortcut: dedupe state (completed steps) is in-memory only; revisit
-//! when the controller persists migration state, since a restarted
-//! executor must resume dedupe rather than restart it.
+//! - **Snapshot/restore of dedupe state.** Completed-step dedupe
+//!   entries (only those; see below) serialize to a versioned,
+//!   deterministic byte format
+//!   ([`MigrationExecutor::snapshot_completed_dedupe`]) and restore
+//!   into a fresh executor
+//!   ([`MigrationExecutor::restore_completed_dedupe`]), so a restarted
+//!   agent resumes dedupe instead of re-executing steps the planner
+//!   re-delivers. Active and queued steps are deliberately not
+//!   snapshotted: the planner re-drives them, and resuming a
+//!   half-executed step is the shell's job, not this state machine's.
+//!
+//! shortcut: the snapshot bytes are not persisted anywhere yet; the
+//! agent shell (integration repo) must store them durably and restore
+//! them before handling commands after a restart, or dedupe still
+//! restarts empty.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -85,6 +97,161 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// turns terminal — while keeping the map's memory footprint trivial
 /// next to the Pods the agent runs.
 pub const MAX_COMPLETED_DEDUPE_ENTRIES: usize = 1024;
+
+/// Hard bound on the byte length of a dedupe snapshot accepted by
+/// [`MigrationExecutor::restore_completed_dedupe`]. A snapshot holds at
+/// most a few entries past [`MAX_COMPLETED_DEDUPE_ENTRIES`] (in-flight
+/// migrations' entries), each a short migration id plus a few bytes,
+/// so 1 MiB is far beyond any legitimate snapshot while keeping a
+/// corrupt or hostile input from forcing a large allocation.
+pub const MAX_DEDUPE_SNAPSHOT_BYTES: usize = 1024 * 1024;
+
+/// Magic header of a dedupe snapshot: "FLMD" (fleetr migration dedupe).
+const DEDUPE_SNAPSHOT_MAGIC: &[u8; 4] = b"FLMD";
+/// The only snapshot format version this build writes and reads.
+const DEDUPE_SNAPSHOT_VERSION: u8 = 1;
+/// Header length: magic (4) + version (1) + entry count (4, big-endian).
+const DEDUPE_SNAPSHOT_HEADER_LEN: usize = 9;
+
+/// Why a dedupe snapshot was rejected by
+/// [`MigrationExecutor::restore_completed_dedupe`]. On any of these,
+/// the executor's state is unchanged: restore never partially applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DedupeSnapshotError {
+    /// Input longer than [`MAX_DEDUPE_SNAPSHOT_BYTES`].
+    TooLarge {
+        /// Byte length of the rejected input.
+        len: usize,
+    },
+    /// Input does not start with the snapshot magic header.
+    BadMagic,
+    /// Snapshot format version this build does not understand.
+    UnsupportedVersion(u8),
+    /// Input ends before the header or a declared entry is complete.
+    Truncated,
+    /// Extra bytes after the last declared entry.
+    TrailingBytes,
+    /// A step-kind code that names no [`StepKind`].
+    InvalidStepKind(u8),
+    /// An event code that names no completion event, or one the step
+    /// kind can never complete with.
+    InvalidEventKind(u8),
+    /// A migration id that is not valid UTF-8.
+    InvalidMigrationId,
+    /// The same (migration, step) entry appears twice; a snapshot this
+    /// executor wrote never contains duplicates.
+    DuplicateEntry,
+}
+
+impl std::fmt::Display for DedupeSnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DedupeSnapshotError::TooLarge { len } => write!(
+                f,
+                "dedupe snapshot of {len} bytes exceeds the {MAX_DEDUPE_SNAPSHOT_BYTES}-byte bound"
+            ),
+            DedupeSnapshotError::BadMagic => write!(f, "dedupe snapshot has a bad magic header"),
+            DedupeSnapshotError::UnsupportedVersion(v) => {
+                write!(f, "unsupported dedupe snapshot version {v}")
+            }
+            DedupeSnapshotError::Truncated => write!(f, "dedupe snapshot is truncated"),
+            DedupeSnapshotError::TrailingBytes => {
+                write!(f, "dedupe snapshot has trailing bytes")
+            }
+            DedupeSnapshotError::InvalidStepKind(c) => {
+                write!(f, "dedupe snapshot has invalid step kind code {c}")
+            }
+            DedupeSnapshotError::InvalidEventKind(c) => {
+                write!(f, "dedupe snapshot has invalid event kind code {c}")
+            }
+            DedupeSnapshotError::InvalidMigrationId => {
+                write!(f, "dedupe snapshot has a non-UTF-8 migration id")
+            }
+            DedupeSnapshotError::DuplicateEntry => {
+                write!(f, "dedupe snapshot contains a duplicate entry")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DedupeSnapshotError {}
+
+impl StepKind {
+    /// Stable snapshot code; never renumber, only append new kinds.
+    fn snapshot_code(self) -> u8 {
+        match self {
+            StepKind::FenceSource => 0,
+            StepKind::ResumeSource => 1,
+            StepKind::StartTarget => 2,
+            StepKind::StopTarget => 3,
+            StepKind::StopSource => 4,
+            StepKind::DrainSource => 5,
+            StepKind::RestoreSourceTargets => 6,
+        }
+    }
+
+    fn from_snapshot_code(code: u8) -> Result<Self, DedupeSnapshotError> {
+        Ok(match code {
+            0 => StepKind::FenceSource,
+            1 => StepKind::ResumeSource,
+            2 => StepKind::StartTarget,
+            3 => StepKind::StopTarget,
+            4 => StepKind::StopSource,
+            5 => StepKind::DrainSource,
+            6 => StepKind::RestoreSourceTargets,
+            other => return Err(DedupeSnapshotError::InvalidStepKind(other)),
+        })
+    }
+
+    /// Whether a completed entry for this step can carry `event`:
+    /// `None` only for a drain/stop superseded by a restore, otherwise
+    /// exactly the event(s) the step completes with.
+    fn allows_completion_event(self, event: Option<EventKind>) -> bool {
+        match (self, event) {
+            (_, None) => matches!(self, StepKind::DrainSource | StepKind::StopSource),
+            (StepKind::FenceSource, Some(EventKind::SourceFenced))
+            | (StepKind::ResumeSource, Some(EventKind::SourceResumed))
+            | (StepKind::StartTarget, Some(EventKind::TargetStarted))
+            | (StepKind::StopTarget, Some(EventKind::TargetStopped))
+            | (StepKind::StopSource, Some(EventKind::SourceStopped))
+            | (StepKind::DrainSource, Some(EventKind::SourceDrained))
+            | (StepKind::DrainSource, Some(EventKind::DrainTimeout))
+            | (StepKind::RestoreSourceTargets, Some(EventKind::SourceTargetsRestored)) => true,
+            _ => false,
+        }
+    }
+}
+
+impl EventKind {
+    /// Stable snapshot code; 0 is reserved for "no event" in an entry.
+    fn snapshot_code(self) -> u8 {
+        match self {
+            EventKind::SourceFenced => 1,
+            EventKind::SourceResumed => 2,
+            EventKind::TargetStarted => 3,
+            EventKind::TargetStopped => 4,
+            EventKind::SourceStopped => 5,
+            EventKind::SourceDrained => 6,
+            EventKind::DrainTimeout => 7,
+            EventKind::SourceTargetsRestored => 8,
+        }
+    }
+
+    fn from_snapshot_code(code: u8) -> Result<Option<Self>, DedupeSnapshotError> {
+        Ok(match code {
+            0 => None,
+            1 => Some(EventKind::SourceFenced),
+            2 => Some(EventKind::SourceResumed),
+            3 => Some(EventKind::TargetStarted),
+            4 => Some(EventKind::TargetStopped),
+            5 => Some(EventKind::SourceStopped),
+            6 => Some(EventKind::SourceDrained),
+            7 => Some(EventKind::DrainTimeout),
+            8 => Some(EventKind::SourceTargetsRestored),
+            other => return Err(DedupeSnapshotError::InvalidEventKind(other)),
+        })
+    }
+}
 
 /// One migration step a planner can ask this agent to execute. The step
 /// kind (see [`MigrationStep::kind`]) is the dedupe key together with
@@ -523,6 +690,120 @@ impl MigrationExecutor {
     /// so the count can exceed the cap by those in-flight entries.
     pub fn completed_dedupe_len(&self) -> usize {
         self.completed.len()
+    }
+
+    /// Serialize the completed-step dedupe entries to the versioned
+    /// snapshot format, in completion order (oldest first) so eviction
+    /// order survives a restart. Deterministic: the same state always
+    /// snapshots to the same bytes, and restoring then re-snapshotting
+    /// is byte-identical. Only completed dedupe state is included;
+    /// active and queued steps are not (the planner re-drives them,
+    /// and resuming a half-executed step is the shell's job).
+    ///
+    /// Format v1: magic `FLMD`, version byte, entry count (u32
+    /// big-endian), then per entry: migration id length (u32
+    /// big-endian), id bytes, step-kind code, completion-event code
+    /// (0 for a superseded drain/stop with no event). The event is
+    /// stored so a duplicate re-delivered after a restart re-reports
+    /// its completion exactly as it would have before.
+    pub fn snapshot_completed_dedupe(&self) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(DEDUPE_SNAPSHOT_HEADER_LEN + self.completed_order.len() * 16);
+        out.extend_from_slice(DEDUPE_SNAPSHOT_MAGIC);
+        out.push(DEDUPE_SNAPSHOT_VERSION);
+        out.extend_from_slice(&(self.completed_order.len() as u32).to_be_bytes());
+        for key in &self.completed_order {
+            let (migration, kind) = key;
+            out.extend_from_slice(&(migration.len() as u32).to_be_bytes());
+            out.extend_from_slice(migration.as_bytes());
+            out.push(kind.snapshot_code());
+            out.push(
+                self.completed[key]
+                    .map(EventKind::snapshot_code)
+                    .unwrap_or(0),
+            );
+        }
+        out
+    }
+
+    /// Replace the completed-step dedupe state with the entries in a
+    /// snapshot written by
+    /// [`MigrationExecutor::snapshot_completed_dedupe`], preserving
+    /// completion (eviction) order. Intended for a fresh executor at
+    /// startup, before any command is handled; active and queued
+    /// steps are untouched.
+    ///
+    /// A snapshot holding more than [`MAX_COMPLETED_DEDUPE_ENTRIES`]
+    /// entries (possible when in-flight migrations' entries pushed
+    /// the writer past the cap) is trimmed oldest-first to the cap:
+    /// after a restart those migrations are re-driven by the planner,
+    /// so their oldest entries are the same ones eviction would have
+    /// dropped first. On any error the state is unchanged.
+    pub fn restore_completed_dedupe(&mut self, bytes: &[u8]) -> Result<(), DedupeSnapshotError> {
+        if bytes.len() > MAX_DEDUPE_SNAPSHOT_BYTES {
+            return Err(DedupeSnapshotError::TooLarge { len: bytes.len() });
+        }
+        if bytes.len() < DEDUPE_SNAPSHOT_HEADER_LEN {
+            // Too short for a header; if it does not even start with
+            // the magic it is not a snapshot at all.
+            return Err(if bytes.starts_with(DEDUPE_SNAPSHOT_MAGIC) {
+                DedupeSnapshotError::Truncated
+            } else {
+                DedupeSnapshotError::BadMagic
+            });
+        }
+        if &bytes[..4] != DEDUPE_SNAPSHOT_MAGIC {
+            return Err(DedupeSnapshotError::BadMagic);
+        }
+        let version = bytes[4];
+        if version != DEDUPE_SNAPSHOT_VERSION {
+            return Err(DedupeSnapshotError::UnsupportedVersion(version));
+        }
+        let count = u32::from_be_bytes(bytes[5..9].try_into().expect("4 bytes")) as usize;
+        // Parse into fresh state first; assign only on full success so
+        // a corrupt snapshot never partially applies. The entry count
+        // is not trusted for allocation: each entry needs at least 6
+        // bytes, so an oversized count fails as Truncated quickly.
+        let mut completed: BTreeMap<(String, StepKind), Option<EventKind>> = BTreeMap::new();
+        let mut order: VecDeque<(String, StepKind)> = VecDeque::new();
+        let mut rest = &bytes[DEDUPE_SNAPSHOT_HEADER_LEN..];
+        for _ in 0..count {
+            if rest.len() < 4 {
+                return Err(DedupeSnapshotError::Truncated);
+            }
+            let id_len = u32::from_be_bytes(rest[..4].try_into().expect("4 bytes")) as usize;
+            rest = &rest[4..];
+            // id bytes + step code + event code must all be present.
+            if rest.len() < id_len.saturating_add(2) {
+                return Err(DedupeSnapshotError::Truncated);
+            }
+            let migration = std::str::from_utf8(&rest[..id_len])
+                .map_err(|_| DedupeSnapshotError::InvalidMigrationId)?
+                .to_string();
+            let kind = StepKind::from_snapshot_code(rest[id_len])?;
+            let event_code = rest[id_len + 1];
+            let event = EventKind::from_snapshot_code(event_code)?;
+            if !kind.allows_completion_event(event) {
+                return Err(DedupeSnapshotError::InvalidEventKind(event_code));
+            }
+            rest = &rest[id_len + 2..];
+            let key = (migration, kind);
+            if completed.insert(key.clone(), event).is_some() {
+                return Err(DedupeSnapshotError::DuplicateEntry);
+            }
+            order.push_back(key);
+        }
+        if !rest.is_empty() {
+            return Err(DedupeSnapshotError::TrailingBytes);
+        }
+        // Trim oldest-first to the cap (see the doc comment).
+        while order.len() > MAX_COMPLETED_DEDUPE_ENTRIES {
+            let key = order.pop_front().expect("order non-empty");
+            completed.remove(&key);
+        }
+        self.completed = completed;
+        self.completed_order = order;
+        Ok(())
     }
 
     /// Record a completed step for dedupe, evicting oldest-completed
@@ -1194,6 +1475,200 @@ mod tests {
         // The evicted entry was the oldest filler, not m-r's drain.
         let out = ex.handle_command(cmd("filler0", "api", MigrationStep::FenceSource), 4);
         assert_eq!(out.disposition, Some(Disposition::Accepted));
+    }
+
+    /// Build a v1 snapshot by hand from (migration, step code, event
+    /// code) entries, for inputs no live executor would produce.
+    fn craft_snapshot(entries: &[(&str, u8, u8)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(DEDUPE_SNAPSHOT_MAGIC);
+        out.push(DEDUPE_SNAPSHOT_VERSION);
+        out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for (migration, step, event) in entries {
+            out.extend_from_slice(&(migration.len() as u32).to_be_bytes());
+            out.extend_from_slice(migration.as_bytes());
+            out.push(*step);
+            out.push(*event);
+        }
+        out
+    }
+
+    #[test]
+    fn restored_dedupe_dedupes_redelivered_completed_steps() {
+        let mut ex = MigrationExecutor::new();
+        complete_fence(&mut ex, "m1", "web");
+        // A restore supersedes m2's drain/stop: no-event entries.
+        ex.handle_command(cmd("m2", "web", MigrationStep::RestoreSourceTargets), 2);
+        ex.report("web", Report::TargetsRestored, 3);
+        // An active step is not part of the snapshot.
+        ex.handle_command(cmd("m3", "web", MigrationStep::StartTarget), 4);
+        let snapshot = ex.snapshot_completed_dedupe();
+
+        let mut restored = MigrationExecutor::new();
+        restored.restore_completed_dedupe(&snapshot).unwrap();
+        assert_eq!(restored.completed_dedupe_len(), ex.completed_dedupe_len());
+
+        // Completed step: duplicate, no action, completion re-reported.
+        let out = restored.handle_command(cmd("m1", "web", MigrationStep::FenceSource), 10);
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+        assert_eq!(event_kinds(&out), [EventKind::SourceFenced]);
+        // Superseded drain: duplicate with no event, never re-drains.
+        let out = restored.handle_command(
+            cmd("m2", "web", MigrationStep::DrainSource { timeout_ms: 5 }),
+            11,
+        );
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        assert!(out.actions.is_empty());
+        assert!(out.events.is_empty());
+        // The merely-active step was not snapshotted: re-delivery is
+        // new work for the restarted executor (planner re-drives it).
+        let out = restored.handle_command(cmd("m3", "web", MigrationStep::StartTarget), 12);
+        assert_eq!(out.disposition, Some(Disposition::Accepted));
+        assert_eq!(action_kinds(&out), [ActionKind::StartTarget]);
+    }
+
+    #[test]
+    fn snapshot_round_trips_byte_identically_and_deterministically() {
+        let mut ex = MigrationExecutor::new();
+        // Empty state round-trips too.
+        let empty = ex.snapshot_completed_dedupe();
+        let mut restored = MigrationExecutor::new();
+        restored.restore_completed_dedupe(&empty).unwrap();
+        assert_eq!(restored.snapshot_completed_dedupe(), empty);
+
+        complete_fence(&mut ex, "m-longer-id", "web");
+        ex.handle_command(cmd("m2", "api", MigrationStep::StopSource), 2);
+        ex.report("api", Report::SourceStopped, 3);
+        let snapshot = ex.snapshot_completed_dedupe();
+        assert_eq!(snapshot, ex.snapshot_completed_dedupe(), "deterministic");
+
+        let mut restored = MigrationExecutor::new();
+        restored.restore_completed_dedupe(&snapshot).unwrap();
+        assert_eq!(restored.snapshot_completed_dedupe(), snapshot);
+    }
+
+    #[test]
+    fn corrupt_snapshots_are_rejected_with_state_unchanged() {
+        let mut ex = MigrationExecutor::new();
+        complete_fence(&mut ex, "keep", "web");
+        let before = ex.snapshot_completed_dedupe();
+        let valid = craft_snapshot(&[("m1", 0, 1)]);
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'X';
+        let mut bad_version = valid.clone();
+        bad_version[4] = DEDUPE_SNAPSHOT_VERSION + 1;
+        let mut bad_count = valid.clone();
+        bad_count[8] = 2; // declares 2 entries, holds 1
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        let cases: Vec<(Vec<u8>, DedupeSnapshotError)> = vec![
+            (Vec::new(), DedupeSnapshotError::BadMagic),
+            (b"FLMD".to_vec(), DedupeSnapshotError::Truncated),
+            (bad_magic, DedupeSnapshotError::BadMagic),
+            (
+                bad_version,
+                DedupeSnapshotError::UnsupportedVersion(DEDUPE_SNAPSHOT_VERSION + 1),
+            ),
+            (bad_count, DedupeSnapshotError::Truncated),
+            // Cut inside the entry's id / codes.
+            (
+                valid[..valid.len() - 1].to_vec(),
+                DedupeSnapshotError::Truncated,
+            ),
+            (trailing, DedupeSnapshotError::TrailingBytes),
+            (
+                craft_snapshot(&[("m1", 99, 1)]),
+                DedupeSnapshotError::InvalidStepKind(99),
+            ),
+            (
+                craft_snapshot(&[("m1", 0, 99)]),
+                DedupeSnapshotError::InvalidEventKind(99),
+            ),
+            // A fence can never complete with TargetStarted, and a
+            // fence entry always carries its event.
+            (
+                craft_snapshot(&[("m1", 0, 3)]),
+                DedupeSnapshotError::InvalidEventKind(3),
+            ),
+            (
+                craft_snapshot(&[("m1", 0, 0)]),
+                DedupeSnapshotError::InvalidEventKind(0),
+            ),
+            (
+                craft_snapshot(&[("m1", 0, 1), ("m1", 0, 1)]),
+                DedupeSnapshotError::DuplicateEntry,
+            ),
+            (
+                vec![0u8; MAX_DEDUPE_SNAPSHOT_BYTES + 1],
+                DedupeSnapshotError::TooLarge {
+                    len: MAX_DEDUPE_SNAPSHOT_BYTES + 1,
+                },
+            ),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(ex.restore_completed_dedupe(&bytes), Err(expected));
+            assert_eq!(
+                ex.snapshot_completed_dedupe(),
+                before,
+                "state unchanged after rejected restore"
+            );
+        }
+        // Non-UTF-8 migration id.
+        let mut bad_utf8 = craft_snapshot(&[("m1", 0, 1)]);
+        bad_utf8[DEDUPE_SNAPSHOT_HEADER_LEN + 4] = 0xff;
+        assert_eq!(
+            ex.restore_completed_dedupe(&bad_utf8),
+            Err(DedupeSnapshotError::InvalidMigrationId)
+        );
+        assert_eq!(ex.snapshot_completed_dedupe(), before);
+    }
+
+    #[test]
+    fn restore_trims_entries_past_the_cap_oldest_first() {
+        // More entries than the cap (as an in-flight-protected writer
+        // could produce): the oldest are trimmed, the cap holds.
+        let total = MAX_COMPLETED_DEDUPE_ENTRIES + 5;
+        let ids: Vec<String> = (0..total).map(|i| format!("m{i}")).collect();
+        let entries: Vec<(&str, u8, u8)> = ids.iter().map(|id| (id.as_str(), 0, 1)).collect();
+        let mut ex = MigrationExecutor::new();
+        ex.restore_completed_dedupe(&craft_snapshot(&entries))
+            .unwrap();
+        assert_eq!(ex.completed_dedupe_len(), MAX_COMPLETED_DEDUPE_ENTRIES);
+
+        // Newest survived and dedupes; the trimmed oldest is new work.
+        let newest = format!("m{}", total - 1);
+        let out = ex.handle_command(cmd(&newest, "web", MigrationStep::FenceSource), 0);
+        assert_eq!(out.disposition, Some(Disposition::Duplicate));
+        let out = ex.handle_command(cmd("m0", "web", MigrationStep::FenceSource), 1);
+        assert_eq!(out.disposition, Some(Disposition::Accepted));
+    }
+
+    #[test]
+    fn eviction_order_after_restore_matches_without_restore() {
+        let mut original = MigrationExecutor::new();
+        for i in 0..MAX_COMPLETED_DEDUPE_ENTRIES {
+            complete_fence(&mut original, &format!("m{i}"), "web");
+        }
+        let mut restored = MigrationExecutor::new();
+        restored
+            .restore_completed_dedupe(&original.snapshot_completed_dedupe())
+            .unwrap();
+
+        // One more completion in each evicts the same oldest entry.
+        complete_fence(&mut original, "m-new", "web");
+        complete_fence(&mut restored, "m-new", "web");
+        assert_eq!(
+            restored.snapshot_completed_dedupe(),
+            original.snapshot_completed_dedupe()
+        );
+        for ex in [&mut original, &mut restored] {
+            let out = ex.handle_command(cmd("m1", "web", MigrationStep::FenceSource), 2);
+            assert_eq!(out.disposition, Some(Disposition::Duplicate));
+            let out = ex.handle_command(cmd("m0", "web", MigrationStep::FenceSource), 3);
+            assert_eq!(out.disposition, Some(Disposition::Accepted));
+        }
     }
 
     #[test]
