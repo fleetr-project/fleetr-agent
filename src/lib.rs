@@ -2,6 +2,7 @@
 
 pub mod backoff;
 pub mod conditions;
+pub mod dedupe_store;
 pub mod lease;
 pub mod logseg;
 pub mod migration;
@@ -15,6 +16,7 @@ pub use conditions::{
     DiskSignal, HostSampler, MemorySample, MemorySignal, NodeConditions, Observation,
     ProcHostSampler, CONDITIONS_PUBLISH_INTERVAL_MS,
 };
+pub use dedupe_store::{DedupeSnapshotStore, DedupeStoreError};
 pub use lease::LeaseRenewer;
 pub use logseg::{Caps, LogError, LogRecord, PodLogs, SegmentWriter, Stream};
 pub use migration::{

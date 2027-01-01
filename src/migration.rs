@@ -82,10 +82,12 @@
 //!   snapshotted: the planner re-drives them, and resuming a
 //!   half-executed step is the shell's job, not this state machine's.
 //!
-//! shortcut: the snapshot bytes are not persisted anywhere yet; the
-//! agent shell (integration repo) must store them durably and restore
-//! them before handling commands after a restart, or dedupe still
-//! restarts empty.
+//! shortcut: the durable byte store exists
+//! ([`crate::dedupe_store::DedupeSnapshotStore`], fleetr-agent#65),
+//! but the agent shell (integration repo) does not call it yet: it
+//! must pick the path, save on a cadence that covers completions,
+//! and restore before handling commands after a restart, or dedupe
+//! still restarts empty.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
