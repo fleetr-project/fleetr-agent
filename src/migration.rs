@@ -82,12 +82,15 @@
 //!   snapshotted: the planner re-drives them, and resuming a
 //!   half-executed step is the shell's job, not this state machine's.
 //!
-//! shortcut: the durable byte store exists
-//! ([`crate::dedupe_store::DedupeSnapshotStore`], fleetr-agent#65),
-//! but the agent shell (integration repo) does not call it yet: it
-//! must pick the path, save on a cadence that covers completions,
-//! and restore before handling commands after a restart, or dedupe
-//! still restarts empty.
+//! The durable byte store
+//! ([`crate::dedupe_store::DedupeSnapshotStore`], fleetr-agent#65)
+//! is wired into the agent shell (integration repo, fleetr#291): it
+//! restores `<log_dir>/.fleetr-store/migration-dedupe.snapshot`
+//! before handling commands after a restart and saves after every
+//! call that completes a step. A missing file is a fresh start; a
+//! corrupt or oversized file is logged, dedupe starts empty, and
+//! the file is left in place until the first completed step's save
+//! replaces it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
