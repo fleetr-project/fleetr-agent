@@ -1,0 +1,369 @@
+//! Pod certificate lifecycle planning: when to request or renew a Pod leaf
+//! certificate through the Pod CSR endpoint (fleetr-api#153).
+//!
+//! Like [`crate::lease::LeaseRenewer`] and [`crate::backoff::RestartTracker`]
+//! this is pure sans-IO: the caller supplies the logical time (`now_ms`) and
+//! the set of Pods assigned to this Node, and gets back the set of Pods to
+//! request a CSR for now. Nothing here generates keys or CSRs, talks to the
+//! API server, or stores leaves; the agent shell (a follow-up) does that and
+//! reports each attempt's outcome back through
+//! [`PodCertPlanner::record_success`] / [`PodCertPlanner::record_failure`].
+//!
+//! # Rules
+//!
+//! - A Pod with no leaf is requested immediately.
+//! - A Pod whose leaf is expired, or whose remaining validity has dropped to
+//!   the configured fraction of its total validity (one third by default),
+//!   is renewed. The boundary is inclusive: remaining validity exactly at
+//!   the fraction renews, one millisecond above it does not.
+//! - After a failed request the Pod backs off exponentially: the delay after
+//!   the n-th consecutive failure is `base_ms << (n - 1)`, capped at
+//!   `cap_ms`, with no jitter, so the schedule is deterministic. A request
+//!   is due again at `failed_at + delay` (inclusive), and only if the Pod
+//!   still needs a certificate then.
+//! - A successful request resets the failure streak, so the next failure
+//!   waits `base_ms` again. The caller is expected to feed the new leaf back
+//!   in as the Pod's input; `record_success` itself only clears backoff.
+//! - A Pod that leaves the assigned set drops all planner state: if it is
+//!   assigned again later it starts fresh, with no inherited backoff.
+//!
+//! [`PodCertPlanner::plan`] is a query apart from pruning departed Pods:
+//! calling it repeatedly with the same inputs returns the same set until an
+//! outcome is recorded, so the caller must record every attempt it makes
+//! (or deduplicate in-flight requests itself).
+//!
+//! Hypothesis (RULES.md #7): renewing at one third of total validity leaves
+//! enough slack for the backoff schedule above (10 s doubling to a 5 min
+//! cap) to ride out an API-server outage without the leaf expiring, for any
+//! leaf lifetime of an hour or more. Verify by fault injection once the
+//! shell wiring lands: kill the CSR endpoint for a third of a short-lived
+//! leaf's validity and check the Pod never serves with an expired leaf.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Planner constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PodCertConfig {
+    /// Renew when the remaining validity is at most
+    /// `renew_remaining_num / renew_remaining_den` of the total validity.
+    pub renew_remaining_num: u64,
+    pub renew_remaining_den: u64,
+    /// Delay after the first failed request of a streak.
+    pub backoff_base_ms: u64,
+    /// The backoff delay never grows beyond this.
+    pub backoff_cap_ms: u64,
+}
+
+impl Default for PodCertConfig {
+    fn default() -> Self {
+        PodCertConfig {
+            renew_remaining_num: 1,
+            renew_remaining_den: 3,
+            // The same schedule as the container-restart backoff defaults.
+            backoff_base_ms: 10_000,
+            backoff_cap_ms: 300_000,
+        }
+    }
+}
+
+/// Identity of one Pod incarnation: the Pod name plus its server-assigned
+/// `metadata.uid`, as in [`crate::sync::ContainerKey`]. A Pod deleted and
+/// recreated under the same name has a different uid and gets fresh state.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PodKey {
+    pub pod: String,
+    pub uid: String,
+}
+
+/// Validity window of the leaf a Pod currently holds, in the caller's
+/// logical milliseconds. Both ends are needed: the renewal rule is a
+/// fraction of the total validity, not a fixed lead time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeafValidity {
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// One assigned Pod as the planner sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodCertInput {
+    pub key: PodKey,
+    /// The leaf the Pod currently holds, or `None` if it has none yet.
+    pub leaf: Option<LeafValidity>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Entry {
+    /// Consecutive failed requests since the last success (or assignment).
+    failures: u32,
+    /// Earliest time the next request may be made, set by a failure.
+    retry_at_ms: Option<u64>,
+}
+
+/// Decides which assigned Pods need a CSR requested now. In-memory only: an
+/// agent restart starts from a clean slate, which is safe because a Pod
+/// with no recorded leaf is simply requested again.
+#[derive(Debug, Default)]
+pub struct PodCertPlanner {
+    cfg: PodCertConfig,
+    entries: BTreeMap<PodKey, Entry>,
+}
+
+impl PodCertPlanner {
+    /// A planner with `cfg`, clamped so the renewal fraction lies in
+    /// `0..=1` and the backoff base is at least 1 ms (a zero base would
+    /// retry in a hot loop).
+    pub fn new(mut cfg: PodCertConfig) -> Self {
+        cfg.renew_remaining_den = cfg.renew_remaining_den.max(1);
+        cfg.renew_remaining_num = cfg.renew_remaining_num.min(cfg.renew_remaining_den);
+        cfg.backoff_base_ms = cfg.backoff_base_ms.max(1);
+        PodCertPlanner {
+            cfg,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// The Pods to request a CSR for at `now_ms`, given the Pods currently
+    /// assigned to this Node. State for Pods absent from `assigned` is
+    /// dropped. Duplicate keys in `assigned` are reported at most once;
+    /// the first occurrence decides.
+    pub fn plan(&mut self, now_ms: u64, assigned: &[PodCertInput]) -> BTreeSet<PodKey> {
+        let present: BTreeSet<&PodKey> = assigned.iter().map(|i| &i.key).collect();
+        self.entries.retain(|key, _| present.contains(key));
+        let mut due = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for input in assigned {
+            if !seen.insert(&input.key) {
+                continue;
+            }
+            if self.needs_cert(now_ms, input.leaf) && self.backoff_elapsed(now_ms, &input.key) {
+                due.insert(input.key.clone());
+            }
+        }
+        due
+    }
+
+    /// Record a CSR request the API server accepted for `key`. Resets the
+    /// failure streak and clears any pending backoff.
+    pub fn record_success(&mut self, key: &PodKey) {
+        self.entries.remove(key);
+    }
+
+    /// Record a failed CSR request for `key`, attempted at `at_ms`. Arms
+    /// the exponential backoff described in the module docs.
+    pub fn record_failure(&mut self, key: &PodKey, at_ms: u64) {
+        let entry = self.entries.entry(key.clone()).or_default();
+        entry.failures = entry.failures.saturating_add(1);
+        let shift = (entry.failures - 1).min(63);
+        let delay = self
+            .cfg
+            .backoff_base_ms
+            .saturating_mul(1u64 << shift)
+            .min(self.cfg.backoff_cap_ms);
+        entry.retry_at_ms = Some(at_ms.saturating_add(delay));
+    }
+
+    /// Consecutive failures recorded for `key` (0 if none or unknown).
+    pub fn failures(&self, key: &PodKey) -> u32 {
+        self.entries.get(key).map_or(0, |e| e.failures)
+    }
+
+    /// Earliest time the next request for `key` may be made, if it is in
+    /// backoff.
+    pub fn retry_at_ms(&self, key: &PodKey) -> Option<u64> {
+        self.entries.get(key).and_then(|e| e.retry_at_ms)
+    }
+
+    fn needs_cert(&self, now_ms: u64, leaf: Option<LeafValidity>) -> bool {
+        let Some(leaf) = leaf else {
+            return true;
+        };
+        let total = leaf.expires_at_ms.saturating_sub(leaf.issued_at_ms);
+        if total == 0 {
+            return true; // a zero-length (or inverted) window is never healthy
+        }
+        let remaining = leaf.expires_at_ms.saturating_sub(now_ms);
+        // remaining / total <= num / den, cross-multiplied in u128 so no
+        // validity window can overflow. A not-yet-issued leaf (now before
+        // issued_at) has remaining > total and is healthy.
+        u128::from(remaining) * u128::from(self.cfg.renew_remaining_den)
+            <= u128::from(total) * u128::from(self.cfg.renew_remaining_num)
+    }
+
+    fn backoff_elapsed(&self, now_ms: u64, key: &PodKey) -> bool {
+        self.retry_at_ms(key).is_none_or(|t| now_ms >= t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(pod: &str) -> PodKey {
+        PodKey {
+            pod: pod.into(),
+            uid: format!("uid-{pod}"),
+        }
+    }
+
+    fn input(pod: &str, leaf: Option<LeafValidity>) -> PodCertInput {
+        PodCertInput {
+            key: key(pod),
+            leaf,
+        }
+    }
+
+    fn leaf(issued_at_ms: u64, expires_at_ms: u64) -> Option<LeafValidity> {
+        Some(LeafValidity {
+            issued_at_ms,
+            expires_at_ms,
+        })
+    }
+
+    fn planner() -> PodCertPlanner {
+        PodCertPlanner::new(PodCertConfig {
+            renew_remaining_num: 1,
+            renew_remaining_den: 3,
+            backoff_base_ms: 100,
+            backoff_cap_ms: 250,
+        })
+    }
+
+    #[test]
+    fn no_leaf_requests_immediately_healthy_leaf_does_not() {
+        let mut p = planner();
+        let assigned = [input("bare", None), input("healthy", leaf(0, 300))];
+        assert_eq!(p.plan(0, &assigned), BTreeSet::from([key("bare")]));
+        // Repeated planning without a recorded outcome is stable.
+        assert_eq!(p.plan(0, &assigned), BTreeSet::from([key("bare")]));
+    }
+
+    #[test]
+    fn renewal_boundary_is_exact() {
+        let mut p = planner();
+        // Total validity 300, so renewal is due at 100 ms remaining.
+        let assigned = [input("web", leaf(0, 300))];
+        assert!(p.plan(199, &assigned).is_empty(), "101 ms left: healthy");
+        assert_eq!(
+            p.plan(200, &assigned),
+            BTreeSet::from([key("web")]),
+            "exactly 100 ms left: renew"
+        );
+        assert_eq!(
+            p.plan(300, &assigned),
+            BTreeSet::from([key("web")]),
+            "expired at expires_at"
+        );
+        assert_eq!(p.plan(10_000, &assigned), BTreeSet::from([key("web")]));
+        // A zero-length validity window is never healthy.
+        assert_eq!(
+            p.plan(0, &[input("zero", leaf(50, 50))]),
+            BTreeSet::from([key("zero")])
+        );
+    }
+
+    #[test]
+    fn failures_back_off_exponentially_up_to_the_cap() {
+        let mut p = planner();
+        let assigned = [input("web", None)];
+        assert_eq!(p.plan(0, &assigned), BTreeSet::from([key("web")]));
+
+        // base 100, cap 250: delays 100, 200, 250, 250, ...
+        let mut at = 0;
+        for delay in [100, 200, 250, 250] {
+            p.record_failure(&key("web"), at);
+            assert_eq!(p.retry_at_ms(&key("web")), Some(at + delay));
+            assert!(
+                p.plan(at + delay - 1, &assigned).is_empty(),
+                "still backing off 1 ms before the deadline"
+            );
+            assert_eq!(
+                p.plan(at + delay, &assigned),
+                BTreeSet::from([key("web")]),
+                "due exactly at the deadline"
+            );
+            at += delay;
+        }
+        assert_eq!(p.failures(&key("web")), 4);
+    }
+
+    #[test]
+    fn backoff_withholds_renewal_but_not_a_healthy_leaf() {
+        let mut p = planner();
+        // Renewal due from t=200; a failure at t=200 withholds it to t=300.
+        let assigned = [input("web", leaf(0, 300))];
+        p.record_failure(&key("web"), 200);
+        assert!(p.plan(299, &assigned).is_empty());
+        assert_eq!(p.plan(300, &assigned), BTreeSet::from([key("web")]));
+        // The same backoff never makes a healthy leaf due early.
+        let healthy = [input("web", leaf(200, 500))];
+        assert!(p.plan(300, &healthy).is_empty());
+    }
+
+    #[test]
+    fn departed_pod_state_is_forgotten() {
+        let mut p = planner();
+        let assigned = [input("web", None)];
+        p.record_failure(&key("web"), 0);
+        assert!(p.plan(50, &assigned).is_empty(), "in backoff");
+        // The Pod leaves the assigned set, then comes back: fresh state,
+        // so it is due immediately instead of waiting out the old backoff.
+        assert!(p.plan(50, &[]).is_empty());
+        assert_eq!(p.failures(&key("web")), 0);
+        assert_eq!(p.plan(50, &assigned), BTreeSet::from([key("web")]));
+        // A recreated Pod (same name, new uid) is a different key entirely.
+        let recreated = PodCertInput {
+            key: PodKey {
+                pod: "web".into(),
+                uid: "uid-new".into(),
+            },
+            leaf: None,
+        };
+        p.record_failure(&key("web"), 50);
+        let want = BTreeSet::from([recreated.key.clone()]);
+        assert_eq!(p.plan(60, std::slice::from_ref(&recreated)), want);
+    }
+
+    #[test]
+    fn success_resets_backoff() {
+        let mut p = planner();
+        let assigned = [input("web", None)];
+        p.record_failure(&key("web"), 0);
+        p.record_failure(&key("web"), 100);
+        assert_eq!(p.failures(&key("web")), 2);
+        p.record_success(&key("web"));
+        assert_eq!(p.failures(&key("web")), 0);
+        assert_eq!(p.retry_at_ms(&key("web")), None);
+        // The next failure waits the base delay again, not the doubled one.
+        p.record_failure(&key("web"), 300);
+        assert_eq!(p.retry_at_ms(&key("web")), Some(400));
+        assert!(p.plan(399, &assigned).is_empty());
+        assert_eq!(p.plan(400, &assigned), BTreeSet::from([key("web")]));
+    }
+
+    #[test]
+    fn duplicate_inputs_are_reported_once() {
+        let mut p = planner();
+        let assigned = [input("web", None), input("web", None)];
+        assert_eq!(p.plan(0, &assigned), BTreeSet::from([key("web")]));
+    }
+
+    #[test]
+    fn config_is_clamped() {
+        let mut p = PodCertPlanner::new(PodCertConfig {
+            renew_remaining_num: 5,
+            renew_remaining_den: 0,
+            backoff_base_ms: 0,
+            backoff_cap_ms: 250,
+        });
+        // Fraction clamped to 1/1: any remaining validity at or below the
+        // total renews, so even a fresh leaf is due.
+        assert_eq!(
+            p.plan(0, &[input("web", leaf(0, 300))]),
+            BTreeSet::from([key("web")])
+        );
+        // Base clamped to 1 ms instead of a zero-delay hot loop.
+        p.record_failure(&key("web"), 0);
+        assert_eq!(p.retry_at_ms(&key("web")), Some(1));
+    }
+}
