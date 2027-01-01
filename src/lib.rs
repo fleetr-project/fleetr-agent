@@ -2,6 +2,7 @@
 
 pub mod backoff;
 pub mod cert;
+pub mod cert_files;
 pub mod conditions;
 pub mod dedupe_store;
 pub mod lease;
@@ -15,6 +16,11 @@ pub use backoff::{plan_with_backoff, BackoffConfig, RestartTracker};
 // Pod leaf csr request/renew planner: when each Pod needs a certificate
 // requested or renewed, with failure backoff (see `cert` module docs).
 pub use cert::{LeafValidity, PodCertConfig, PodCertInput, PodCertPlanner, PodKey};
+// Atomic owner-only file delivery of the Pod leaf pair (see
+// `cert_files` module docs).
+pub use cert_files::{
+    pod_cert_dir, remove_pod_leaf, write_pod_leaf, CertFilesError, CERT_FILE_NAME, KEY_FILE_NAME,
+};
 pub use conditions::{
     parse_meminfo, Condition, ConditionConfig, ConditionMonitor, ConditionPublisher, DiskSample,
     DiskSignal, HostSampler, MemorySample, MemorySignal, NodeConditions, Observation,
