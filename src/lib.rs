@@ -16,7 +16,7 @@ pub use conditions::{
     ProcHostSampler, CONDITIONS_PUBLISH_INTERVAL_MS,
 };
 pub use lease::LeaseRenewer;
-pub use logseg::{Caps, LogError, PodLogs, SegmentWriter};
+pub use logseg::{Caps, LogError, LogRecord, PodLogs, SegmentWriter, Stream};
 pub use migration::{
     Action, ActionKind, DedupeSnapshotError, Disposition, Event, EventKind, LeaseProof,
     MigrationCommand, MigrationExecutor, MigrationStep, Outcome, Report, StepKind,

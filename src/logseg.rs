@@ -2,9 +2,12 @@
 //!
 //! Each container gets a directory `<root>/<pod>/<container>/` holding
 //! segment files named `<base offset, 20 digits>.seg`. A segment is a run of
-//! records `[0: u32][magic: u32][len: u32 LE][crc32: u32 LE][len ^ magic: u32 LE][payload]`;
-//! a record's offset is its
-//! sequence number in the container's stream. The writer starts a new segment
+//! records; a record's offset is its sequence number in the container's
+//! stream. Current (v2) records are
+//! `[0: u32][magic: u32][len: u32 LE][crc32: u32 LE][len ^ magic: u32 LE][captured_ms: u64 LE][stream: u32 LE][payload]`,
+//! carrying the capture time and stdout/stderr stream the caller observed,
+//! so readers no longer approximate either at ship time. The CRC covers the
+//! capture time, the stream tag and the payload. The writer starts a new segment
 //! when the current one would exceed `Caps::segment_bytes`, and deletes the
 //! oldest segments while the directory exceeds `Caps::total_bytes` (the
 //! segment being written is never deleted).
@@ -20,14 +23,18 @@
 //! damaged header corruption too, instead of a torn tail that would silently
 //! truncate every record after it.
 //!
-//! Segments written before the magic existed hold legacy records
-//! `[len: u32 LE][crc32: u32 LE][payload]` and stay readable. Framing is
-//! detected per segment from its first word: empty payloads are never
-//! written, so a legacy segment's first length is non-zero, while a new
-//! segment starts with the zero sentinel word; the two cannot be confused.
-//! The writer never mixes framings in one segment: appending to a legacy
-//! segment rolls to a fresh segment first, so a legacy segment is only ever
-//! read, never extended.
+//! Older segments stay readable exactly as written and expose no capture
+//! time or stream: v1 records
+//! `[0: u32][magic: u32][len: u32 LE][crc32: u32 LE][len ^ magic: u32 LE][payload]`
+//! (the v2 header without the last two fields, under a different magic) and
+//! legacy records `[len: u32 LE][crc32: u32 LE][payload]` from before the
+//! magic existed. Framing is detected per segment from its first words:
+//! empty payloads are never written, so a legacy segment's first length is
+//! non-zero, while a v1/v2 segment starts with the zero sentinel word and
+//! its magic tells v1 from v2; none of the three can be confused. The
+//! writer never mixes framings in one segment: appending to a legacy or v1
+//! segment rolls to a fresh v2 segment first, so an older segment is only
+//! ever read, never extended.
 //!
 //! This is the agent's I/O shell, not a sans-IO core: it reads and writes files.
 
@@ -37,13 +44,72 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-/// Bytes in a new-framing record header (see the module docs).
+/// Bytes in a v1 record header (see the module docs).
 const HEADER: usize = 20;
+/// Bytes in a v2 record header: the v1 header plus capture time and stream.
+const HEADER_V2: usize = 32;
 /// Bytes in a legacy record header: `[len: u32 LE][crc32: u32 LE]`.
 const LEGACY_HEADER: usize = 8;
-/// Per-record magic, stored as the second header word; the last header word
-/// is `len ^ MAGIC`, so corrupting the length field breaks the check.
+/// Per-record magic, stored as the second header word; the fifth header word
+/// is `len ^ magic`, so corrupting the length field breaks the check.
 const MAGIC: u32 = 0x464C_4C47; // "FLLG"
+/// The v2 magic; distinct from [`MAGIC`] so framing detection per segment
+/// can tell a v2 segment from a v1 one by the second header word.
+const MAGIC_V2: u32 = 0x464C_4732; // "FLG2"
+/// `captured_ms` value stored when the caller does not know the capture
+/// time; readers expose it as `None`, never as a real timestamp.
+const UNKNOWN_MS: u64 = u64::MAX;
+
+/// Which output stream a record was captured from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+    /// stdout and stderr drained together, unattributed. This is what
+    /// [`PodLogs::pump`] records today: `ContainerRuntime::take_output`
+    /// returns one merged buffer, and splitting it needs a runtime trait
+    /// change in the other repos, so the tag says `Merged` plainly instead
+    /// of guessing stdout.
+    Merged,
+}
+
+impl Stream {
+    fn tag(self) -> u32 {
+        match self {
+            Stream::Stdout => 1,
+            Stream::Stderr => 2,
+            Stream::Merged => 0,
+        }
+    }
+
+    fn from_tag(tag: u32) -> Option<Self> {
+        match tag {
+            0 => Some(Stream::Merged),
+            1 => Some(Stream::Stdout),
+            2 => Some(Stream::Stderr),
+            _ => None,
+        }
+    }
+}
+
+/// One log record as read back: its offset, the capture time and stream
+/// stored with it (`None` for legacy/v1 records, and for v2 records written
+/// without a known capture time), and the payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogRecord {
+    pub offset: u64,
+    pub captured_ms: Option<u64>,
+    pub stream: Option<Stream>,
+    pub payload: Vec<u8>,
+}
+
+/// The record framing of one segment, detected from its first words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Legacy,
+    V1,
+    V2,
+}
 
 #[derive(Debug)]
 pub enum LogError {
@@ -98,9 +164,10 @@ pub struct SegmentWriter {
     /// A segment file was created or deleted since the last successful
     /// `sync`, so the directory entry itself needs an fsync.
     dir_unsynced: bool,
-    /// The current segment holds legacy-framing records. The first append
-    /// rolls to a fresh segment instead of mixing framings in one file.
-    legacy: bool,
+    /// Framing of the current segment. The first append to a legacy or v1
+    /// segment rolls to a fresh v2 segment instead of mixing framings in
+    /// one file.
+    framing: Framing,
     /// Test seam: when set, the next record write stores only this many bytes
     /// and fails, like ENOSPC in the middle of `write_all`.
     #[cfg(test)]
@@ -136,7 +203,13 @@ impl SegmentWriter {
             r => (r?, true),
         };
         let (recs, valid) = parse(&bytes, &path, true)?;
-        let legacy = is_legacy(&bytes[..valid as usize]);
+        // An empty valid prefix (new segment, or a torn first record just
+        // truncated away) takes the framing the writer will put in it: v2.
+        let framing = if valid == 0 {
+            Framing::V2
+        } else {
+            framing_of(&bytes[..valid as usize])
+        };
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         file.set_len(valid)?;
         Ok(SegmentWriter {
@@ -151,7 +224,7 @@ impl SegmentWriter {
             dirty: valid != bytes.len() as u64,
             pending_sync: Vec::new(),
             dir_unsynced: !dir_existed || !file_existed,
-            legacy,
+            framing,
             #[cfg(test)]
             fail_after: None,
             #[cfg(test)]
@@ -170,12 +243,37 @@ impl SegmentWriter {
         self.next
     }
 
-    /// Append one record. Empty payloads are skipped: a zero-length record
-    /// is indistinguishable from a zero-filled torn tail. The record is
-    /// durable against host power loss only after [`SegmentWriter::sync`]
-    /// succeeds; `PodLogs::pump` syncs once per container per batch rather
-    /// than paying an fsync per record.
+    /// Append one record whose capture time is unknown, recorded as such
+    /// (readers expose `captured_ms: None`) with a [`Stream::Merged`] tag.
+    /// Prefer [`SegmentWriter::append_at`] when the capture time is known.
     pub fn append(&mut self, payload: &[u8]) -> Result<(), LogError> {
+        self.append_record(payload, UNKNOWN_MS, Stream::Merged)
+    }
+
+    /// Append one record captured at `captured_ms` (milliseconds since the
+    /// Unix epoch, injected by the caller so the writer itself never reads
+    /// a clock) from `stream`. `u64::MAX` is reserved for "unknown" and
+    /// reads back as `None`.
+    pub fn append_at(
+        &mut self,
+        payload: &[u8],
+        captured_ms: u64,
+        stream: Stream,
+    ) -> Result<(), LogError> {
+        self.append_record(payload, captured_ms, stream)
+    }
+
+    /// Append one v2 record. Empty payloads are skipped: a zero-length
+    /// record is indistinguishable from a zero-filled torn tail. The record
+    /// is durable against host power loss only after
+    /// [`SegmentWriter::sync`] succeeds; `PodLogs::pump` syncs once per
+    /// container per batch rather than paying an fsync per record.
+    fn append_record(
+        &mut self,
+        payload: &[u8],
+        captured_ms: u64,
+        stream: Stream,
+    ) -> Result<(), LogError> {
         if self.poisoned {
             return Err(io::Error::other(
                 "segment writer poisoned: a partial record could not be truncated; reopen to recover",
@@ -187,9 +285,11 @@ impl SegmentWriter {
         }
         let len = u32::try_from(payload.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "record over 4 GiB"))?;
-        let rec = (HEADER + payload.len()) as u64;
-        // A legacy segment is never extended with new-framing records.
-        if self.size > 0 && (self.legacy || self.size + rec > self.caps.segment_bytes) {
+        let rec = (HEADER_V2 + payload.len()) as u64;
+        // A legacy or v1 segment is never extended with v2 records.
+        if self.size > 0
+            && (self.framing != Framing::V2 || self.size + rec > self.caps.segment_bytes)
+        {
             let new = OpenOptions::new()
                 .create_new(true)
                 .append(true)
@@ -201,14 +301,16 @@ impl SegmentWriter {
             self.dirty = false;
             self.dir_unsynced = true;
             self.size = 0;
-            self.legacy = false;
+            self.framing = Framing::V2;
         }
         let mut buf = Vec::with_capacity(rec as usize);
         buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&MAGIC.to_le_bytes());
+        buf.extend_from_slice(&MAGIC_V2.to_le_bytes());
         buf.extend_from_slice(&len.to_le_bytes());
-        buf.extend_from_slice(&crc32(payload).to_le_bytes());
-        buf.extend_from_slice(&(len ^ MAGIC).to_le_bytes());
+        buf.extend_from_slice(&crc32_v2(captured_ms, stream, payload).to_le_bytes());
+        buf.extend_from_slice(&(len ^ MAGIC_V2).to_le_bytes());
+        buf.extend_from_slice(&captured_ms.to_le_bytes());
+        buf.extend_from_slice(&stream.tag().to_le_bytes());
         buf.extend_from_slice(payload);
         // One write per record, so a reader sees either a whole or a short record.
         if let Err(e) = self.write_record(&buf) {
@@ -318,15 +420,26 @@ impl SegmentWriter {
 }
 
 /// Read every record with offset `>= from`, oldest first, as
-/// `(offset, payload)`. Offsets already deleted by retention are skipped, so
-/// the first returned offset can be greater than `from`. Safe to call while a
-/// writer appends: a record still being written is not returned yet.
+/// `(offset, payload)`. [`read_records_from`] also exposes each record's
+/// capture time and stream.
+pub fn read_from(dir: &Path, from: u64) -> Result<Vec<(u64, Vec<u8>)>, LogError> {
+    Ok(read_records_from(dir, from)?
+        .into_iter()
+        .map(|r| (r.offset, r.payload))
+        .collect())
+}
+
+/// Read every record with offset `>= from`, oldest first, with the capture
+/// time and stream stored in its header (`None` for legacy/v1 records).
+/// Offsets already deleted by retention are skipped, so the first returned
+/// offset can be greater than `from`. Safe to call while a writer appends:
+/// a record still being written is not returned yet.
 ///
 /// The result is always a gapless run of offsets. A directory listing that
 /// races with segment creation can miss an existing file (seen on ext4 under
 /// load), which would show up as a hole between two listed segments; the
 /// listing is then retried, and [`LogError::Gap`] is returned if it persists.
-pub fn read_from(dir: &Path, from: u64) -> Result<Vec<(u64, Vec<u8>)>, LogError> {
+pub fn read_records_from(dir: &Path, from: u64) -> Result<Vec<LogRecord>, LogError> {
     const ATTEMPTS: usize = 5;
     let mut last = None;
     for _ in 0..ATTEMPTS {
@@ -338,8 +451,8 @@ pub fn read_from(dir: &Path, from: u64) -> Result<Vec<(u64, Vec<u8>)>, LogError>
     Err(last.expect("ATTEMPTS > 0"))
 }
 
-/// [`read_from`] over one directory listing, without retrying.
-fn read_listing(segs: &[(u64, PathBuf)], from: u64) -> Result<Vec<(u64, Vec<u8>)>, LogError> {
+/// [`read_records_from`] over one directory listing, without retrying.
+fn read_listing(segs: &[(u64, PathBuf)], from: u64) -> Result<Vec<LogRecord>, LogError> {
     let mut out = Vec::new();
     // Offset the next read segment must start at, if a segment was read before it.
     let mut expect: Option<u64> = None;
@@ -373,18 +486,57 @@ fn read_listing(segs: &[(u64, PathBuf)], from: u64) -> Result<Vec<(u64, Vec<u8>)
             });
         }
         expect = Some(base + recs.len() as u64);
-        out.extend((*base..).zip(recs).filter(|(o, _)| *o >= from));
+        out.extend(
+            (*base..)
+                .zip(recs)
+                .filter(|(o, _)| *o >= from)
+                .map(|(offset, r)| LogRecord {
+                    offset,
+                    captured_ms: r.captured_ms,
+                    stream: r.stream,
+                    payload: r.payload,
+                }),
+        );
     }
     Ok(out)
 }
 
-/// Whether `bytes` (a whole segment, or its valid prefix) holds legacy
-/// records. Detection is per segment from the first word: a legacy segment
-/// starts with a non-zero length (empty payloads are never written), a new
-/// segment with the zero sentinel word. An empty segment is neither; it is
-/// reported as new framing, which is what the writer will put in it.
-fn is_legacy(bytes: &[u8]) -> bool {
-    bytes.len() >= 4 && u32::from_le_bytes(bytes[..4].try_into().unwrap()) != 0
+/// The framing of a segment, from its first words: a legacy segment starts
+/// with a non-zero length (empty payloads are never written), a v1/v2
+/// segment with the zero sentinel word, and the magic word tells v1 from
+/// v2. Anything else starting with the sentinel (a damaged magic, a torn
+/// first header) is parsed as v1, whose header checks report the damage
+/// exactly as before v2 existed. An empty segment is reported as v2, which
+/// is what the writer will put in it.
+fn framing_of(bytes: &[u8]) -> Framing {
+    let word = |off: usize| -> Option<u32> {
+        bytes
+            .get(off..off + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    match (word(0), word(4)) {
+        (Some(0), Some(MAGIC_V2)) => Framing::V2,
+        (Some(0), _) => Framing::V1,
+        (Some(_), _) => Framing::Legacy,
+        (None, _) => Framing::V2,
+    }
+}
+
+/// One parsed record, before its offset is assigned.
+struct Parsed {
+    captured_ms: Option<u64>,
+    stream: Option<Stream>,
+    payload: Vec<u8>,
+}
+
+impl Parsed {
+    fn untimed(payload: &[u8]) -> Self {
+        Parsed {
+            captured_ms: None,
+            stream: None,
+            payload: payload.to_vec(),
+        }
+    }
 }
 
 /// Parse whole records, returning them and the byte length they cover. Stops
@@ -394,46 +546,88 @@ fn is_legacy(bytes: &[u8]) -> bool {
 /// the payload. A mismatch on a record followed by more bytes, or in an
 /// older segment, is `Corrupt`.
 ///
-/// In new framing a full header whose sentinel, magic, or `len ^ magic`
+/// In v1/v2 framing a full header whose sentinel, magic, or `len ^ magic`
 /// check word does not match is `Corrupt` in any segment, including the
 /// newest: a torn write leaves either fewer bytes than a header or a whole
 /// header whose payload is cut short, never a whole header with a bad
 /// magic. A damaged length field breaks the check word, so it is
-/// reported instead of truncating the records after it. Legacy framing has
-/// no magic to check, so it keeps the old rule (a zero or oversized length
-/// stops the parse); legacy segments are read-only and age out through
-/// retention.
-fn parse(bytes: &[u8], path: &Path, newest: bool) -> Result<(Vec<Vec<u8>>, u64), LogError> {
-    if is_legacy(bytes) {
-        return parse_legacy(bytes, path, newest);
+/// reported instead of truncating the records after it. A v2 stream tag
+/// that names no stream is likewise `Corrupt`. Legacy framing has no magic
+/// to check, so it keeps the old rule (a zero or oversized length stops
+/// the parse); legacy segments are read-only and age out through retention.
+fn parse(bytes: &[u8], path: &Path, newest: bool) -> Result<(Vec<Parsed>, u64), LogError> {
+    match framing_of(bytes) {
+        Framing::Legacy => parse_legacy(bytes, path, newest),
+        Framing::V1 => parse_framed(bytes, path, newest, false),
+        Framing::V2 => parse_framed(bytes, path, newest, true),
     }
+}
+
+/// [`parse`] for a v1 (`v2 == false`) or v2 segment.
+fn parse_framed(
+    bytes: &[u8],
+    path: &Path,
+    newest: bool,
+    v2: bool,
+) -> Result<(Vec<Parsed>, u64), LogError> {
+    let (header, magic) = if v2 {
+        (HEADER_V2, MAGIC_V2)
+    } else {
+        (HEADER, MAGIC)
+    };
     let mut pos = 0;
     let mut recs = Vec::new();
-    while bytes.len() - pos >= HEADER {
+    while bytes.len() - pos >= header {
         let word =
             |off: usize| u32::from_le_bytes(bytes[pos + off..pos + off + 4].try_into().unwrap());
-        let (sentinel, magic, len, crc, check) = (word(0), word(4), word(8), word(12), word(16));
-        if sentinel != 0 || magic != MAGIC || check != len ^ MAGIC || len == 0 {
+        let (sentinel, rec_magic, len, crc, check) =
+            (word(0), word(4), word(8), word(12), word(16));
+        if sentinel != 0 || rec_magic != magic || check != len ^ magic || len == 0 {
             return Err(LogError::Corrupt {
                 segment: path.to_path_buf(),
                 pos: pos as u64,
             });
         }
-        let end = pos + HEADER + len as usize;
+        let end = pos + header + len as usize;
         if end > bytes.len() {
             break; // header whole, payload cut short: torn tail
         }
-        let payload = &bytes[pos + HEADER..end];
-        if crc32(payload) != crc {
-            if newest && end == bytes.len() {
-                break;
+        let payload = &bytes[pos + header..end];
+        let parsed = if v2 {
+            let captured_ms = u64::from_le_bytes(bytes[pos + 20..pos + 28].try_into().unwrap());
+            let Some(stream) = Stream::from_tag(word(28)) else {
+                return Err(LogError::Corrupt {
+                    segment: path.to_path_buf(),
+                    pos: pos as u64,
+                });
+            };
+            if crc32_v2(captured_ms, stream, payload) != crc {
+                if newest && end == bytes.len() {
+                    break;
+                }
+                return Err(LogError::Corrupt {
+                    segment: path.to_path_buf(),
+                    pos: pos as u64,
+                });
             }
-            return Err(LogError::Corrupt {
-                segment: path.to_path_buf(),
-                pos: pos as u64,
-            });
-        }
-        recs.push(payload.to_vec());
+            Parsed {
+                captured_ms: (captured_ms != UNKNOWN_MS).then_some(captured_ms),
+                stream: Some(stream),
+                payload: payload.to_vec(),
+            }
+        } else {
+            if crc32(payload) != crc {
+                if newest && end == bytes.len() {
+                    break;
+                }
+                return Err(LogError::Corrupt {
+                    segment: path.to_path_buf(),
+                    pos: pos as u64,
+                });
+            }
+            Parsed::untimed(payload)
+        };
+        recs.push(parsed);
         pos = end;
     }
     Ok((recs, pos as u64))
@@ -441,7 +635,7 @@ fn parse(bytes: &[u8], path: &Path, newest: bool) -> Result<(Vec<Vec<u8>>, u64),
 
 /// [`parse`] for a legacy segment: `[len: u32 LE][crc32: u32 LE][payload]`
 /// records, stopping at a zero or oversized length (torn tail).
-fn parse_legacy(bytes: &[u8], path: &Path, newest: bool) -> Result<(Vec<Vec<u8>>, u64), LogError> {
+fn parse_legacy(bytes: &[u8], path: &Path, newest: bool) -> Result<(Vec<Parsed>, u64), LogError> {
     let mut pos = 0;
     let mut recs = Vec::new();
     while bytes.len() - pos >= LEGACY_HEADER {
@@ -461,7 +655,7 @@ fn parse_legacy(bytes: &[u8], path: &Path, newest: bool) -> Result<(Vec<Vec<u8>>
                 pos: pos as u64,
             });
         }
-        recs.push(payload.to_vec());
+        recs.push(Parsed::untimed(payload));
         pos = end;
     }
     Ok((recs, pos as u64))
@@ -495,14 +689,27 @@ fn segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, LogError> {
 
 /// CRC-32 (IEEE), bitwise.
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
+    crc32_update(!0u32, data) ^ !0u32
+}
+
+/// Feed `data` into a running CRC-32 state (pre-final-xor).
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
             crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
         }
     }
-    !crc
+    crc
+}
+
+/// The v2 record CRC: over the capture time, the stream tag and the
+/// payload, so corrupting any of the three is detected, not just the
+/// payload.
+fn crc32_v2(captured_ms: u64, stream: Stream, payload: &[u8]) -> u32 {
+    let crc = crc32_update(!0u32, &captured_ms.to_le_bytes());
+    let crc = crc32_update(crc, &stream.tag().to_le_bytes());
+    crc32_update(crc, payload) ^ !0u32
 }
 
 /// Reject a Pod or container name that is not a safe single path component.
@@ -591,15 +798,37 @@ impl PodLogs {
     }
 
     /// Drain new output of every container the runtime lists into its
-    /// segments, one record per non-empty chunk, then sync that container
-    /// once: records of a container this pump reports no failure for are
-    /// durable against host power loss, at a cost of one fsync per
-    /// container per pump. Continues past failures and returns them. Call
-    /// before applying `Stop` ops so final output is kept.
+    /// segments, one record per non-empty chunk, stamped with the current
+    /// wall-clock time, then sync that container once: records of a
+    /// container this pump reports no failure for are durable against host
+    /// power loss, at a cost of one fsync per container per pump. Continues
+    /// past failures and returns them. Call before applying `Stop` ops so
+    /// final output is kept.
+    ///
+    /// The drain is one merged stdout/stderr buffer
+    /// (`ContainerRuntime::take_output`), so records are tagged
+    /// [`Stream::Merged`]; splitting the streams needs a runtime trait
+    /// change in the other repos.
     pub fn pump(&mut self, rt: &mut impl ContainerRuntime) -> Vec<(ContainerKey, LogError)> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(UNKNOWN_MS);
+        self.pump_at(rt, now_ms)
+    }
+
+    /// [`PodLogs::pump`] with the capture time injected instead of read
+    /// from the wall clock, so tests stay deterministic. Every record of
+    /// one pump carries `captured_ms`: it is when the agent drained the
+    /// output, the closest capture time the merged drain can offer.
+    pub fn pump_at(
+        &mut self,
+        rt: &mut impl ContainerRuntime,
+        captured_ms: u64,
+    ) -> Vec<(ContainerKey, LogError)> {
         let mut failed = Vec::new();
         for c in rt.list() {
-            if let Err(e) = self.pump_one(rt, &c.key) {
+            if let Err(e) = self.pump_one(rt, &c.key, captured_ms) {
                 failed.push((c.key, e));
             }
         }
@@ -610,6 +839,7 @@ impl PodLogs {
         &mut self,
         rt: &mut impl ContainerRuntime,
         key: &ContainerKey,
+        captured_ms: u64,
     ) -> Result<(), LogError> {
         if !self.writers.contains_key(key) {
             let w = SegmentWriter::open(&self.dir(key)?, self.caps)?;
@@ -625,7 +855,7 @@ impl PodLogs {
         let writer = self.writers.get_mut(key).unwrap();
         let mut appended = false;
         for part in out.chunks(chunk) {
-            writer.append(part)?;
+            writer.append_at(part, captured_ms, Stream::Merged)?;
             appended = true;
         }
         // Sync once per batch, not per record. Also sync when this pump
@@ -641,6 +871,11 @@ impl PodLogs {
 
     pub fn read(&self, key: &ContainerKey, from: u64) -> Result<Vec<(u64, Vec<u8>)>, LogError> {
         read_from(&self.dir(key)?, from)
+    }
+
+    /// [`PodLogs::read`] with each record's capture time and stream.
+    pub fn read_records(&self, key: &ContainerKey, from: u64) -> Result<Vec<LogRecord>, LogError> {
+        read_records_from(&self.dir(key)?, from)
     }
 }
 
@@ -658,7 +893,7 @@ mod tests {
     }
 
     const BIG: Caps = Caps {
-        segment_bytes: 64,
+        segment_bytes: 96,
         total_bytes: u64::MAX,
     };
 
@@ -725,7 +960,7 @@ mod tests {
     fn failed_append_leaves_no_partial_record_after_rotation() {
         let d = tmp("failed-append-rot");
         let mut w = SegmentWriter::open(&d, BIG).unwrap();
-        // Two 30-byte records fill segment 0 to 60 of 64 bytes.
+        // Two 42-byte records fill segment 0 to 84 of 96 bytes.
         for i in 0..2 {
             w.append(&rec(i)).unwrap();
         }
@@ -758,7 +993,7 @@ mod tests {
         for i in 0..10 {
             w.append(&rec(i)).unwrap();
         }
-        // 30-byte records in 64-byte segments: 2 per segment.
+        // 42-byte records (32-byte header) in 96-byte segments: 2 per segment.
         let bases: Vec<u64> = segments(&d).unwrap().iter().map(|s| s.0).collect();
         assert_eq!(bases, vec![0, 2, 4, 6, 8]);
         let all: Vec<_> = (0..10).map(|i| (i, rec(i))).collect();
@@ -777,8 +1012,8 @@ mod tests {
     fn retention_deletes_oldest_segments() {
         let d = tmp("retention");
         let caps = Caps {
-            segment_bytes: 64,
-            total_bytes: 128,
+            segment_bytes: 96,
+            total_bytes: 192,
         };
         let mut w = SegmentWriter::open(&d, caps).unwrap();
         for i in 0..20 {
@@ -791,7 +1026,7 @@ mod tests {
             assert!(total <= caps.total_bytes, "total {total} after {i}");
         }
         let got = read_from(&d, 0).unwrap();
-        // Segments of 60 bytes: only the newest two (16..18, 18..20) fit.
+        // Segments of 84 bytes: only the newest two (16..18, 18..20) fit.
         assert_eq!(got, (16..20).map(|i| (i, rec(i))).collect::<Vec<_>>());
     }
 
@@ -806,7 +1041,7 @@ mod tests {
         let segs = segments(&d).unwrap();
         for (_, p) in &segs {
             let mut b = fs::read(p).unwrap();
-            b[HEADER + 2] ^= 0x40; // first record's payload
+            b[HEADER_V2 + 2] ^= 0x40; // first record's payload
             fs::write(p, b).unwrap();
         }
         assert!(matches!(
@@ -852,7 +1087,7 @@ mod tests {
         drop(w);
         let (_, p) = segments(&d).unwrap().pop().unwrap();
         let mut b = fs::read(&p).unwrap();
-        b[HEADER] ^= 1;
+        b[HEADER_V2] ^= 1;
         fs::write(&p, b).unwrap();
         assert!(matches!(
             read_from(&d, 0),
@@ -999,6 +1234,206 @@ mod tests {
         b
     }
 
+    /// A hand-built v1 segment: `[0][magic][len][crc][len ^ magic][payload]`
+    /// records, as written before capture time/stream existed.
+    fn v1_segment(payloads: &[&[u8]]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for p in payloads {
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&MAGIC.to_le_bytes());
+            b.extend_from_slice(&(p.len() as u32).to_le_bytes());
+            b.extend_from_slice(&crc32(p).to_le_bytes());
+            b.extend_from_slice(&((p.len() as u32) ^ MAGIC).to_le_bytes());
+            b.extend_from_slice(p);
+        }
+        b
+    }
+
+    #[test]
+    fn v2_records_round_trip_capture_time_and_stream() {
+        let d = tmp("v2-round-trip");
+        let mut w = SegmentWriter::open(
+            &d,
+            Caps {
+                segment_bytes: 1 << 20,
+                total_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+        w.append_at(b"out one", 1_700_000_000_000, Stream::Stdout)
+            .unwrap();
+        w.append_at(b"err one", 1_700_000_000_250, Stream::Stderr)
+            .unwrap();
+        // Unknown capture time reads back as None, never as a timestamp.
+        w.append(b"untimed").unwrap();
+        drop(w);
+        // Reopening a v2 segment appends in place (no roll) until the cap.
+        let mut w = SegmentWriter::open(
+            &d,
+            Caps {
+                segment_bytes: 1 << 20,
+                total_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+        assert_eq!(w.next_offset(), 3);
+        w.append_at(b"out two", 1_700_000_001_000, Stream::Stdout)
+            .unwrap();
+        assert_eq!(segments(&d).unwrap().len(), 1);
+        let got = read_records_from(&d, 0).unwrap();
+        let want = vec![
+            LogRecord {
+                offset: 0,
+                captured_ms: Some(1_700_000_000_000),
+                stream: Some(Stream::Stdout),
+                payload: b"out one".to_vec(),
+            },
+            LogRecord {
+                offset: 1,
+                captured_ms: Some(1_700_000_000_250),
+                stream: Some(Stream::Stderr),
+                payload: b"err one".to_vec(),
+            },
+            LogRecord {
+                offset: 2,
+                captured_ms: None,
+                stream: Some(Stream::Merged),
+                payload: b"untimed".to_vec(),
+            },
+            LogRecord {
+                offset: 3,
+                captured_ms: Some(1_700_000_001_000),
+                stream: Some(Stream::Stdout),
+                payload: b"out two".to_vec(),
+            },
+        ];
+        assert_eq!(got, want);
+        // The payload-only reader sees the same stream.
+        assert_eq!(
+            read_from(&d, 2).unwrap(),
+            vec![(2, b"untimed".to_vec()), (3, b"out two".to_vec())]
+        );
+    }
+
+    #[test]
+    fn v1_and_legacy_segments_read_back_untimed_and_appending_rolls() {
+        for (name, old) in [
+            ("v1-roll", v1_segment(&[b"old one", b"old two"])),
+            ("legacy-roll", legacy_segment(&[b"old one", b"old two"])),
+        ] {
+            let d = tmp(name);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(seg_path(&d, 0), &old).unwrap();
+            // Old records expose no capture time and no stream.
+            let got = read_records_from(&d, 0).unwrap();
+            assert_eq!(got.len(), 2, "{name}");
+            assert!(
+                got.iter()
+                    .all(|r| r.captured_ms.is_none() && r.stream.is_none()),
+                "{name}: {got:?}"
+            );
+            // Appending rolls to a fresh v2 segment instead of mixing
+            // framings, even far below the size cap; the old segment is
+            // byte-identical afterwards.
+            let mut w = SegmentWriter::open(&d, BIG).unwrap();
+            assert_eq!(w.next_offset(), 2, "{name}");
+            w.append_at(&rec(2), 42, Stream::Stderr).unwrap();
+            let bases: Vec<u64> = segments(&d).unwrap().iter().map(|s| s.0).collect();
+            assert_eq!(bases, vec![0, 2], "{name}: append must roll");
+            assert_eq!(fs::read(seg_path(&d, 0)).unwrap(), old, "{name}");
+            let got = read_records_from(&d, 0).unwrap();
+            assert_eq!(got.len(), 3, "{name}");
+            assert_eq!(got[2].captured_ms, Some(42), "{name}");
+            assert_eq!(got[2].stream, Some(Stream::Stderr), "{name}");
+            assert_eq!(got[2].payload, rec(2), "{name}");
+        }
+    }
+
+    #[test]
+    fn v2_torn_tail_and_header_corruption_are_detected() {
+        // Torn tail: a partial v2 header, and a whole header with a cut
+        // payload, both stop the reader and truncate on writer open.
+        for tail_len in [HEADER_V2 - 1, HEADER_V2 + 3] {
+            let d = tmp("v2-torn");
+            let mut w = SegmentWriter::open(&d, BIG).unwrap();
+            w.append_at(&rec(0), 10, Stream::Stdout).unwrap();
+            w.append_at(&rec(1), 11, Stream::Stderr).unwrap();
+            drop(w);
+            let (_, seg) = segments(&d).unwrap().pop().unwrap();
+            let whole = fs::read(&seg).unwrap();
+            let first = HEADER_V2 + rec(0).len();
+            fs::write(&seg, &whole[..first + tail_len]).unwrap();
+            let got = read_records_from(&d, 0).unwrap();
+            assert_eq!(got.len(), 1, "tail_len {tail_len}");
+            assert_eq!(got[0].captured_ms, Some(10));
+            let mut w = SegmentWriter::open(&d, BIG).unwrap();
+            assert_eq!(w.next_offset(), 1, "tail_len {tail_len}");
+            w.append_at(&rec(1), 12, Stream::Stdout).unwrap();
+            assert_eq!(read_records_from(&d, 0).unwrap().len(), 2);
+        }
+        // Corruption in a non-final v2 record: payload, capture time and
+        // stream tag are all CRC-covered, and an unknown stream tag is
+        // corruption even before the CRC is consulted. None of these may
+        // pass as a torn tail truncating the records after it.
+        for (name, off, val) in [
+            ("v2-crc-payload", HEADER_V2, None),
+            ("v2-crc-time", 20, None),
+            ("v2-crc-stream", 28, Some(Stream::Stderr.tag())),
+            ("v2-bad-stream", 28, Some(99)),
+            ("v2-bad-magic", 4, Some(0xDEAD_BEEF)),
+        ] {
+            let d = tmp(name);
+            let mut w = SegmentWriter::open(
+                &d,
+                Caps {
+                    segment_bytes: 1 << 20,
+                    total_bytes: u64::MAX,
+                },
+            )
+            .unwrap();
+            for i in 0..3 {
+                w.append_at(&rec(i), 100 + i, Stream::Stdout).unwrap();
+            }
+            drop(w);
+            let (_, seg) = segments(&d).unwrap().pop().unwrap();
+            let mut b = fs::read(&seg).unwrap();
+            match val {
+                Some(v) => b[off..off + 4].copy_from_slice(&v.to_le_bytes()),
+                None => b[off] ^= 1,
+            }
+            fs::write(&seg, b).unwrap();
+            assert!(
+                matches!(
+                    read_records_from(&d, 0),
+                    Err(LogError::Corrupt { pos: 0, .. })
+                ),
+                "{name} must be corruption"
+            );
+            assert!(
+                matches!(SegmentWriter::open(&d, BIG), Err(LogError::Corrupt { .. })),
+                "{name}: the writer must refuse to truncate past it"
+            );
+        }
+    }
+
+    #[test]
+    fn pump_at_stamps_records_with_injected_time_and_merged_stream() {
+        let root = tmp("pump-at");
+        let mut rt = FakeRuntime::default();
+        let k = started(&mut rt, "p");
+        let mut logs = PodLogs::new(&root, BIG);
+        assert!(logs.pump_at(&mut rt, 1_234).is_empty());
+        rt.emit(&k, b"hello\n");
+        assert!(logs.pump_at(&mut rt, 5_678).is_empty());
+        let got = logs.read_records(&k, 0).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].captured_ms, Some(1_234));
+        assert_eq!(got[1].captured_ms, Some(5_678));
+        // take_output drains stdout/stderr merged, so the tag must say so
+        // rather than claiming stdout.
+        assert!(got.iter().all(|r| r.stream == Some(Stream::Merged)));
+    }
+
     #[test]
     fn legacy_segment_reads_back_and_appending_rolls_to_a_new_segment() {
         let d = tmp("legacy");
@@ -1112,7 +1547,7 @@ mod tests {
         assert!(segs.len() >= 3, "{segs:?}");
         let full = read_listing(&segs, 0).unwrap();
         assert_eq!(
-            full.iter().map(|(o, _)| *o).collect::<Vec<_>>(),
+            full.iter().map(|r| r.offset).collect::<Vec<_>>(),
             (0..9).collect::<Vec<_>>()
         );
         let missing = segs.remove(1);
@@ -1132,7 +1567,7 @@ mod tests {
         let segs = segments(&d).unwrap();
         fs::remove_file(&segs[1].1).unwrap();
         let got = read_listing(&segs, 0).unwrap();
-        assert_eq!(got.first().map(|(o, _)| *o), Some(segs[2].0));
+        assert_eq!(got.first().map(|r| r.offset), Some(segs[2].0));
         assert_eq!(got.len() as u64, 9 - segs[2].0);
     }
 
@@ -1362,8 +1797,8 @@ mod tests {
             let w = logs.writers.get(&k).unwrap();
             (w.file_syncs, w.dir_syncs)
         };
-        // One drain that crosses at least one rotation boundary (64-byte
-        // segments, 32-byte chunks).
+        // One drain that crosses at least one rotation boundary (96-byte
+        // segments, 48-byte chunks).
         rt.emit(&k, &[b'y'; 200]);
         assert!(logs.pump(&mut rt).is_empty());
         let dir = logs.dir(&k).unwrap();

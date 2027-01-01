@@ -263,7 +263,9 @@ pub trait ContainerRuntime {
         None
     }
     /// Drain the container's stdout/stderr produced since the last call
-    /// (empty if none). [`crate::logseg::PodLogs::pump`] stores it.
+    /// (empty if none), merged into one buffer with no stream attribution.
+    /// [`crate::logseg::PodLogs::pump`] stores it, tagging the records
+    /// `Stream::Merged` until this trait can drain the streams apart.
     fn take_output(&mut self, key: &ContainerKey) -> Result<Vec<u8>, RuntimeError>;
 }
 
