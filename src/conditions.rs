@@ -74,12 +74,16 @@
 //! | clear 120 s | 0 | 0 | 30 s | 0 s | 0 | 0 |
 //!
 //! So on these traces the defaults produce zero false latches
-//! and bounded detection delay, and no default was tuned: every
-//! neighbouring value is worse on at least one trace (a 10 s
+//! and bounded detection delay, and no default was tuned: most
+//! neighbouring values are worse on at least one trace (a 10 s
 //! latch false-latches on healthy spikes, 850 permille reads
 //! flapping as sustained pressure, 100 permille disk-free
 //! false-latches on healthy dips, 25 permille misses a disk at
-//! 30 permille free, a 30 s clear window flaps). Hypothesis:
+//! 30 permille free, a 30 s clear window flaps), and the rest
+//! (950 permille, a 120 s clear window) merely tie the defaults
+//! on these traces. The sweep varies free space only; the inode
+//! threshold shares the same comparison but was not swept.
+//! Hypothesis:
 //! this still says nothing about real workloads, whose spike
 //! heights and durations are unknown. Verify there by replaying
 //! recorded `/proc/meminfo` and `statvfs` samples from real
