@@ -27,10 +27,13 @@
 //! - A Pod that leaves the assigned set drops all planner state: if it is
 //!   assigned again later it starts fresh, with no inherited backoff.
 //!
-//! [`PodCertPlanner::plan`] is a query apart from pruning departed Pods:
-//! calling it repeatedly with the same inputs returns the same set until an
-//! outcome is recorded, so the caller must record every attempt it makes
-//! (or deduplicate in-flight requests itself).
+//! [`PodCertPlanner::plan`] tracks in-flight requests itself: a Pod it
+//! returns is marked in flight and is not returned again until
+//! `record_success` / `record_failure` reports the outcome, or the
+//! configured in-flight timeout expires with no outcome recorded (a lost
+//! outcome must not wedge renewal forever). On expiry the Pod is returned
+//! again and the timeout restarts from that re-request. The caller must
+//! still record every attempt it makes; the timeout is only a backstop.
 //!
 //! Hypothesis (RULES.md #7): renewing at one third of total validity leaves
 //! enough slack for the backoff schedule above (10 s doubling to a 5 min
@@ -52,6 +55,11 @@ pub struct PodCertConfig {
     pub backoff_base_ms: u64,
     /// The backoff delay never grows beyond this.
     pub backoff_cap_ms: u64,
+    /// How long a returned Pod stays in flight with no outcome recorded
+    /// before `plan` returns it again. Defaults to the backoff cap: a
+    /// request that has produced no outcome for as long as the longest
+    /// failure backoff is treated as lost.
+    pub in_flight_timeout_ms: u64,
 }
 
 impl Default for PodCertConfig {
@@ -62,6 +70,7 @@ impl Default for PodCertConfig {
             // The same schedule as the container-restart backoff defaults.
             backoff_base_ms: 10_000,
             backoff_cap_ms: 300_000,
+            in_flight_timeout_ms: 300_000,
         }
     }
 }
@@ -98,6 +107,8 @@ struct Entry {
     failures: u32,
     /// Earliest time the next request may be made, set by a failure.
     retry_at_ms: Option<u64>,
+    /// When `plan` last returned this Pod with no outcome recorded yet.
+    in_flight_since_ms: Option<u64>,
 }
 
 /// Decides which assigned Pods need a CSR requested now. In-memory only: an
@@ -111,14 +122,16 @@ pub struct PodCertPlanner {
 
 impl PodCertPlanner {
     /// A planner with `cfg`, clamped so the renewal fraction lies in
-    /// `0..=1`, the backoff base is at least 1 ms, and the backoff cap
+    /// `0..=1`, the backoff base is at least 1 ms, the backoff cap
     /// never undercuts the base (a zero base or cap would retry in a
-    /// hot loop).
+    /// hot loop), and the in-flight timeout is at least 1 ms (a zero
+    /// timeout would defeat the in-flight mark entirely).
     pub fn new(mut cfg: PodCertConfig) -> Self {
         cfg.renew_remaining_den = cfg.renew_remaining_den.max(1);
         cfg.renew_remaining_num = cfg.renew_remaining_num.min(cfg.renew_remaining_den);
         cfg.backoff_base_ms = cfg.backoff_base_ms.max(1);
         cfg.backoff_cap_ms = cfg.backoff_cap_ms.max(cfg.backoff_base_ms);
+        cfg.in_flight_timeout_ms = cfg.in_flight_timeout_ms.max(1);
         PodCertPlanner {
             cfg,
             entries: BTreeMap::new(),
@@ -128,7 +141,10 @@ impl PodCertPlanner {
     /// The Pods to request a CSR for at `now_ms`, given the Pods currently
     /// assigned to this Node. State for Pods absent from `assigned` is
     /// dropped. Duplicate keys in `assigned` are reported at most once;
-    /// the first occurrence decides.
+    /// the first occurrence decides. Every returned Pod is marked in
+    /// flight at `now_ms` and withheld from later calls until an outcome
+    /// is recorded or the in-flight timeout expires (inclusive: due again
+    /// at `returned_at + in_flight_timeout_ms`).
     pub fn plan(&mut self, now_ms: u64, assigned: &[PodCertInput]) -> BTreeSet<PodKey> {
         let present: BTreeSet<&PodKey> = assigned.iter().map(|i| &i.key).collect();
         self.entries.retain(|key, _| present.contains(key));
@@ -138,7 +154,14 @@ impl PodCertPlanner {
             if !seen.insert(&input.key) {
                 continue;
             }
-            if self.needs_cert(now_ms, input.leaf) && self.backoff_elapsed(now_ms, &input.key) {
+            if self.needs_cert(now_ms, input.leaf)
+                && self.backoff_elapsed(now_ms, &input.key)
+                && !self.in_flight(now_ms, &input.key)
+            {
+                self.entries
+                    .entry(input.key.clone())
+                    .or_default()
+                    .in_flight_since_ms = Some(now_ms);
                 due.insert(input.key.clone());
             }
         }
@@ -155,6 +178,7 @@ impl PodCertPlanner {
     /// the exponential backoff described in the module docs.
     pub fn record_failure(&mut self, key: &PodKey, at_ms: u64) {
         let entry = self.entries.entry(key.clone()).or_default();
+        entry.in_flight_since_ms = None;
         entry.failures = entry.failures.saturating_add(1);
         let shift = (entry.failures - 1).min(63);
         let delay = self
@@ -192,8 +216,19 @@ impl PodCertPlanner {
             <= u128::from(total) * u128::from(self.cfg.renew_remaining_num)
     }
 
+    /// When `plan` last returned `key` with no outcome recorded since,
+    /// if a request for it is in flight.
+    pub fn in_flight_since_ms(&self, key: &PodKey) -> Option<u64> {
+        self.entries.get(key).and_then(|e| e.in_flight_since_ms)
+    }
+
     fn backoff_elapsed(&self, now_ms: u64, key: &PodKey) -> bool {
         self.retry_at_ms(key).is_none_or(|t| now_ms >= t)
+    }
+
+    fn in_flight(&self, now_ms: u64, key: &PodKey) -> bool {
+        self.in_flight_since_ms(key)
+            .is_some_and(|t| now_ms < t.saturating_add(self.cfg.in_flight_timeout_ms))
     }
 }
 
@@ -228,6 +263,7 @@ mod tests {
             renew_remaining_den: 3,
             backoff_base_ms: 100,
             backoff_cap_ms: 250,
+            in_flight_timeout_ms: 100,
         })
     }
 
@@ -236,8 +272,8 @@ mod tests {
         let mut p = planner();
         let assigned = [input("bare", None), input("healthy", leaf(0, 300))];
         assert_eq!(p.plan(0, &assigned), BTreeSet::from([key("bare")]));
-        // Repeated planning without a recorded outcome is stable.
-        assert_eq!(p.plan(0, &assigned), BTreeSet::from([key("bare")]));
+        // A second plan before any outcome excludes the in-flight Pod.
+        assert!(p.plan(0, &assigned).is_empty());
     }
 
     #[test]
@@ -344,6 +380,58 @@ mod tests {
     }
 
     #[test]
+    fn in_flight_pod_is_excluded_until_an_outcome_is_recorded() {
+        let mut p = planner();
+        let assigned = [input("web", None)];
+        assert_eq!(p.plan(0, &assigned), BTreeSet::from([key("web")]));
+        assert_eq!(p.in_flight_since_ms(&key("web")), Some(0));
+        assert!(p.plan(1, &assigned).is_empty(), "already in flight");
+        // Success clears the mark: with no leaf fed back yet the Pod is
+        // due again immediately rather than withheld.
+        p.record_success(&key("web"));
+        assert_eq!(p.in_flight_since_ms(&key("web")), None);
+        assert_eq!(p.plan(2, &assigned), BTreeSet::from([key("web")]));
+        // Failure clears the mark too, but backoff takes over: the Pod
+        // reappears only when the backoff deadline is reached, and that
+        // re-request is itself in flight afterwards.
+        p.record_failure(&key("web"), 2);
+        assert_eq!(p.in_flight_since_ms(&key("web")), None);
+        assert!(p.plan(101, &assigned).is_empty(), "backing off");
+        assert_eq!(p.plan(102, &assigned), BTreeSet::from([key("web")]));
+        assert!(p.plan(103, &assigned).is_empty(), "in flight again");
+    }
+
+    #[test]
+    fn in_flight_timeout_re_requests_and_restarts() {
+        let mut p = planner(); // in-flight timeout 100 ms
+        let assigned = [input("web", None)];
+        assert_eq!(p.plan(0, &assigned), BTreeSet::from([key("web")]));
+        assert!(p.plan(99, &assigned).is_empty(), "1 ms before expiry");
+        assert_eq!(
+            p.plan(100, &assigned),
+            BTreeSet::from([key("web")]),
+            "no outcome within the timeout: request again"
+        );
+        // The timeout restarts from the re-request, not the original.
+        assert_eq!(p.in_flight_since_ms(&key("web")), Some(100));
+        assert!(p.plan(199, &assigned).is_empty());
+        assert_eq!(p.plan(200, &assigned), BTreeSet::from([key("web")]));
+    }
+
+    #[test]
+    fn departed_pod_drops_its_in_flight_mark() {
+        let mut p = planner();
+        let assigned = [input("web", None)];
+        assert_eq!(p.plan(0, &assigned), BTreeSet::from([key("web")]));
+        assert!(p.plan(10, &assigned).is_empty(), "in flight");
+        // Leaving and returning starts fresh: due at once, long before
+        // the in-flight timeout of the departed incarnation expires.
+        assert!(p.plan(10, &[]).is_empty());
+        assert_eq!(p.in_flight_since_ms(&key("web")), None);
+        assert_eq!(p.plan(10, &assigned), BTreeSet::from([key("web")]));
+    }
+
+    #[test]
     fn duplicate_inputs_are_reported_once() {
         let mut p = planner();
         let assigned = [input("web", None), input("web", None)];
@@ -357,6 +445,7 @@ mod tests {
             renew_remaining_den: 0,
             backoff_base_ms: 0,
             backoff_cap_ms: 250,
+            in_flight_timeout_ms: 0,
         });
         // Fraction clamped to 1/1: any remaining validity at or below the
         // total renews, so even a fresh leaf is due.
@@ -367,6 +456,16 @@ mod tests {
         // Base clamped to 1 ms instead of a zero-delay hot loop.
         p.record_failure(&key("web"), 0);
         assert_eq!(p.retry_at_ms(&key("web")), Some(1));
+        // In-flight timeout clamped to 1 ms: the Pod returned at t=0
+        // above is still in flight at t=0, and re-requested at t=1.
+        let mut p = PodCertPlanner::new(PodCertConfig {
+            in_flight_timeout_ms: 0,
+            ..PodCertConfig::default()
+        });
+        let assigned = [input("web", None)];
+        assert_eq!(p.plan(0, &assigned), BTreeSet::from([key("web")]));
+        assert!(p.plan(0, &assigned).is_empty());
+        assert_eq!(p.plan(1, &assigned), BTreeSet::from([key("web")]));
 
         // Cap clamped up to the base: a zero cap must not defeat the
         // base clamp and make the Pod due again immediately.
