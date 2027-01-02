@@ -13,9 +13,13 @@ pub mod probe;
 pub mod sync;
 
 pub use backoff::{plan_with_backoff, BackoffConfig, RestartTracker};
-// Pod leaf csr request/renew planner: when each Pod needs a certificate
-// requested or renewed, with failure backoff (see `cert` module docs).
-pub use cert::{LeafValidity, PodCertConfig, PodCertInput, PodCertPlanner, PodKey};
+// Leaf CSR request/renew planners: when each Pod (or Service endpoint
+// pair) needs a certificate requested or renewed, with failure backoff
+// (see `cert` module docs).
+pub use cert::{
+    CertInput, CertPlannerConfig, LeafValidity, PodCertConfig, PodCertInput, PodCertPlanner,
+    PodKey, ServiceCertConfig, ServiceCertInput, ServiceCertPlanner, ServiceKey,
+};
 // Atomic owner-only file delivery of the Pod leaf pair (see
 // `cert_files` module docs).
 pub use cert_files::{
