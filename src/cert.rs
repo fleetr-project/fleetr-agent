@@ -23,8 +23,8 @@
 //!
 //! - A key with no leaf is requested immediately.
 //! - A key whose leaf is expired, or whose remaining validity has dropped
-//!   to the configured fraction of its total validity (one third by
-//!   default, so a one-hour Service leaf renews at two thirds of its
+//!   to the configured fraction of its total validity (one half by
+//!   default, so a one-hour Service leaf renews halfway through its
 //!   life), is renewed. The boundary is inclusive: remaining validity
 //!   exactly at the fraction renews, one millisecond above it does not.
 //! - After a failed request the key backs off exponentially: the delay
@@ -47,12 +47,21 @@
 //! restarts from that re-request. The caller must still record every
 //! attempt it makes; the timeout is only a backstop.
 //!
-//! Hypothesis (RULES.md #7): renewing at one third of total validity leaves
-//! enough slack for the backoff schedule above (10 s doubling to a 5 min
-//! cap) to ride out an API-server outage without the leaf expiring, for any
-//! leaf lifetime of an hour or more. Verify by fault injection once the
-//! shell wiring lands: kill the CSR endpoint for a third of a short-lived
-//! leaf's validity and check the Pod never serves with an expired leaf.
+//! Outage bound (fleetr-agent#79, measured by fleetr-sim#20): the old
+//! one-third-remaining default did NOT ride out an outage just under one
+//! third of a one-hour leaf starting at the renewal point -- the capped
+//! backoff retried 10 s after expiry. Renewing at one half remaining
+//! does: for a leaf lifetime `L >= 1 h`, an outage shorter than `L / 3`
+//! starting at or before the renewal point ends before
+//! `renewal + L / 3`, and the next retry follows the last failed attempt
+//! by at most the 5 min cap, so a retry lands before
+//! `renewal + L / 3 + 300 s <= renewal + L / 2 = expiry` (since
+//! `L / 6 >= 600 s > 300 s`). The regression test
+//! `default_planner_rides_out_just_under_one_third_outage` pins the
+//! one-hour case. Hypothesis (RULES.md #7): the shell wiring preserves
+//! this bound end to end. Verify by fault injection: kill the CSR
+//! endpoint for a third of a short-lived leaf's validity and check the
+//! Pod never serves with an expired leaf.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -78,7 +87,7 @@ impl Default for CertPlannerConfig {
     fn default() -> Self {
         CertPlannerConfig {
             renew_remaining_num: 1,
-            renew_remaining_den: 3,
+            renew_remaining_den: 2,
             // The same schedule as the container-restart backoff defaults.
             backoff_base_ms: 10_000,
             backoff_cap_ms: 300_000,
@@ -756,5 +765,56 @@ mod tests {
         };
         let want = BTreeSet::from([recreated.key.clone()]);
         assert_eq!(p.plan(102, std::slice::from_ref(&recreated)), want);
+    }
+
+    #[test]
+    fn default_planner_rides_out_just_under_one_third_outage() {
+        // fleetr-agent#79 / fleetr-sim#20 counterexample, now with the
+        // default config: one-hour leaf, outage of 1199 s (just under
+        // one third of validity). With the old one-third-remaining
+        // default the retry after the outage landed at t=3610 s, 10 s
+        // past expiry; this test fails on that default.
+        let expiry = 3_600_000u64;
+        let outage_len = 1_199_000u64;
+        // Sweep outage starts from issuance to the renewal point
+        // (t=1_800_000 with the one-half default) in odd steps so the
+        // backoff schedule lands at many alignments against outage end.
+        for start in (0..=1_800_000u64).step_by(37_001) {
+            let outage_end = start + outage_len;
+            let mut p = PodCertPlanner::new(PodCertConfig::default());
+            let assigned = [input("web", leaf(0, expiry))];
+            // First attempt at the renewal point.
+            let mut at = 1_800_000u64;
+            assert_eq!(
+                p.plan(at, &assigned),
+                BTreeSet::from([key("web")]),
+                "renewal due at half remaining (outage start {start})"
+            );
+            let success_at = loop {
+                if at >= outage_end {
+                    break at;
+                }
+                p.record_failure(&key("web"), at);
+                at = p.retry_at_ms(&key("web")).expect("backoff armed");
+                assert_eq!(
+                    p.plan(at, &assigned),
+                    BTreeSet::from([key("web")]),
+                    "retry due at its backoff deadline"
+                );
+            };
+            assert!(
+                success_at < expiry,
+                "outage [{start}, {outage_end}) must not expire the leaf;                  first post-outage attempt at {success_at}, expiry {expiry}"
+            );
+        }
+        // The Service planner shares the config, so it renews at the
+        // same halfway point for a one-hour leaf.
+        let mut sp = ServiceCertPlanner::new(ServiceCertConfig::default());
+        let sassigned = [sinput("web", "web-0", leaf(0, expiry))];
+        assert!(sp.plan(1_799_999, &sassigned).is_empty());
+        assert_eq!(
+            sp.plan(1_800_000, &sassigned),
+            BTreeSet::from([skey("web", "web-0")])
+        );
     }
 }
