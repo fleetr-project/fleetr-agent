@@ -20,10 +20,11 @@ pub use cert::{
     CertInput, CertPlannerConfig, LeafValidity, PodCertConfig, PodCertInput, PodCertPlanner,
     PodKey, ServiceCertConfig, ServiceCertInput, ServiceCertPlanner, ServiceKey,
 };
-// Atomic owner-only file delivery of the Pod leaf pair (see
-// `cert_files` module docs).
+// Atomic owner-only file delivery of Pod and Service leaf pairs
+// (see `cert_files` module docs).
 pub use cert_files::{
-    pod_cert_dir, remove_pod_leaf, write_pod_leaf, CertFilesError, CERT_FILE_NAME, KEY_FILE_NAME,
+    pod_cert_dir, remove_pod_leaf, remove_service_leaf, service_cert_dir, write_pod_leaf,
+    write_service_leaf, CertFilesError, CERT_FILE_NAME, KEY_FILE_NAME, SERVICES_DIR_NAME,
 };
 pub use conditions::{
     parse_meminfo, Condition, ConditionConfig, ConditionMonitor, ConditionPublisher, DiskSample,

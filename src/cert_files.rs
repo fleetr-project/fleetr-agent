@@ -1,10 +1,12 @@
-//! Atomic, owner-only delivery of a Pod's leaf certificate and
-//! private key as files (fleetr-agent#71).
+//! Atomic, owner-only delivery of leaf certificates and private
+//! keys as files: a Pod's own leaf (fleetr-agent#71) and the
+//! Service leaves of the Services it endpoints (fleetr-agent#77).
 //!
-//! [`crate::cert::PodCertPlanner`] decides when a Pod leaf must be
-//! requested or renewed; the shell wiring (a follow-up) obtains the
-//! leaf through the Pod CSR endpoint and hands the PEM bytes here.
-//! Per `docs/pod-mtls.md` in fleetr-pki, delivery is files on a
+//! [`crate::cert::PodCertPlanner`] and
+//! [`crate::cert::ServiceCertPlanner`] decide when a leaf must be
+//! requested or renewed; the shell wiring obtains the leaf through
+//! the CSR endpoints and hands the PEM bytes here. Per
+//! `docs/pod-mtls.md` in fleetr-pki, delivery is files on a
 //! tmpfs-backed mount only the Pod's containers can read: mode 0400,
 //! refreshed by atomic rename so a reader never sees a half-written
 //! file, with the key never on a persistent volume and deleted with
@@ -15,7 +17,12 @@
 //! ```text
 //! <base>/<pod>/tls.crt
 //! <base>/<pod>/tls.key
+//! <base>/<pod>/services/<service>/tls.crt
+//! <base>/<pod>/services/<service>/tls.key
 //! ```
+//!
+//! Removing the Pod leaf also drops the whole `services/` subtree,
+//! so no Service key material outlives the Pod it was delivered to.
 //!
 //! Each file is written to a temp file in the same directory,
 //! fsynced, set to mode 0400, then renamed over the target; the
@@ -45,6 +52,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const CERT_FILE_NAME: &str = "tls.crt";
 /// Private key file name inside the per-Pod directory.
 pub const KEY_FILE_NAME: &str = "tls.key";
+/// Directory under the per-Pod directory holding one subdirectory
+/// per Service the Pod endpoints.
+pub const SERVICES_DIR_NAME: &str = "services";
 
 /// Owner-read-only mode for both delivered files (0400).
 #[cfg(unix)]
@@ -54,12 +64,15 @@ const FILE_MODE: u32 = 0o400;
 #[cfg(unix)]
 const TEMP_MODE: u32 = 0o600;
 
-/// Why delivering or removing a Pod leaf file pair failed.
+/// Why delivering or removing a leaf file pair failed.
 #[derive(Debug)]
 pub enum CertFilesError {
     /// The Pod name is not a single path component, so joining it
     /// under the base directory could escape that directory.
     InvalidPodName(String),
+    /// The Service name is not a single path component, so joining
+    /// it under the Pod directory could escape that directory.
+    InvalidServiceName(String),
     /// The certificate or key bytes were empty; delivering an
     /// empty file would replace a working pair with a broken one.
     EmptyInput(&'static str),
@@ -73,10 +86,13 @@ impl std::fmt::Display for CertFilesError {
             CertFilesError::InvalidPodName(name) => {
                 write!(f, "invalid Pod name for cert delivery: {name:?}")
             }
+            CertFilesError::InvalidServiceName(name) => {
+                write!(f, "invalid Service name for cert delivery: {name:?}")
+            }
             CertFilesError::EmptyInput(which) => {
                 write!(f, "refusing to deliver empty {which}")
             }
-            CertFilesError::Io(e) => write!(f, "Pod cert file delivery I/O error: {e}"),
+            CertFilesError::Io(e) => write!(f, "cert file delivery I/O error: {e}"),
         }
     }
 }
@@ -116,20 +132,61 @@ pub fn write_pod_leaf(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<PathBuf, CertFilesError> {
+    let dir = pod_cert_dir(base, pod_name)?;
+    write_leaf_pair(&dir, cert_pem, key_pem)?;
+    Ok(dir)
+}
+
+/// The directory holding `service_name`'s leaf pair for the Pod
+/// `pod_name` under `base`
+/// (`<base>/<pod>/services/<service>`), after validating that both
+/// names are single path components that cannot escape `base`.
+pub fn service_cert_dir(
+    base: &Path,
+    pod_name: &str,
+    service_name: &str,
+) -> Result<PathBuf, CertFilesError> {
+    validate_service_name(service_name)?;
+    Ok(pod_cert_dir(base, pod_name)?
+        .join(SERVICES_DIR_NAME)
+        .join(service_name))
+}
+
+/// Write `cert_pem` and `key_pem` as the Service leaf pair for the
+/// endpoint Pod `pod_name`, creating the directories if needed,
+/// and return the Service directory. Same atomicity, mode and
+/// error guarantees as [`write_pod_leaf`]: both names are
+/// validated before anything is written, and on failure before
+/// the renames the previous pair is untouched.
+pub fn write_service_leaf(
+    base: &Path,
+    pod_name: &str,
+    service_name: &str,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<PathBuf, CertFilesError> {
+    let dir = service_cert_dir(base, pod_name, service_name)?;
+    write_leaf_pair(&dir, cert_pem, key_pem)?;
+    Ok(dir)
+}
+
+/// Stage both files as fsynced mode-0400 temp files in `dir` and
+/// rename them over the pair; the one write path shared by Pod
+/// and Service delivery.
+fn write_leaf_pair(dir: &Path, cert_pem: &[u8], key_pem: &[u8]) -> Result<(), CertFilesError> {
     if cert_pem.is_empty() {
         return Err(CertFilesError::EmptyInput("certificate"));
     }
     if key_pem.is_empty() {
         return Err(CertFilesError::EmptyInput("private key"));
     }
-    let dir = pod_cert_dir(base, pod_name)?;
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(dir)?;
 
     // Complete and fsync both temp files before renaming either,
     // so the swap itself is two renames with nothing left to fail
     // in between except the renames.
-    let cert_tmp = temp_path(&dir, CERT_FILE_NAME);
-    let key_tmp = temp_path(&dir, KEY_FILE_NAME);
+    let cert_tmp = temp_path(dir, CERT_FILE_NAME);
+    let key_tmp = temp_path(dir, KEY_FILE_NAME);
     let staged = write_temp(&cert_tmp, cert_pem).and_then(|()| write_temp(&key_tmp, key_pem));
     if let Err(e) = staged {
         let _ = std::fs::remove_file(&cert_tmp);
@@ -148,17 +205,78 @@ pub fn write_pod_leaf(
         let _ = std::fs::remove_file(&key_tmp);
         return Err(e.into());
     }
-    sync_dir(&dir)?;
-    Ok(dir)
+    sync_dir(dir)
 }
 
 /// Delete the Pod's `tls.crt` / `tls.key` pair under `base`,
 /// including any temp files a crashed refresh left behind (they
-/// may hold key material). Idempotent: a missing directory or
-/// missing files are success, so Pod deletion can call this
-/// unconditionally.
+/// may hold key material) and the whole `services/` subtree, so
+/// no Service key material outlives the Pod. Idempotent: a
+/// missing directory or missing files are success, so Pod
+/// deletion can call this unconditionally.
 pub fn remove_pod_leaf(base: &Path, pod_name: &str) -> Result<(), CertFilesError> {
     let dir = pod_cert_dir(base, pod_name)?;
+    let mut removed_any = remove_leaf_pair(&dir)?;
+    let services = dir.join(SERVICES_DIR_NAME);
+    // Only a real directory is removed recursively; a symlink (or
+    // plain file) at that path is unlinked itself, never followed
+    // into a tree outside the Pod directory.
+    let services_result = match std::fs::symlink_metadata(&services) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&services),
+        Ok(_) => std::fs::remove_file(&services),
+        Err(e) => Err(e),
+    };
+    match services_result {
+        Ok(()) => removed_any = true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if removed_any {
+        sync_dir(&dir)?;
+    }
+    Ok(())
+}
+
+/// Delete the Service leaf pair for the endpoint Pod `pod_name`,
+/// including temp residue, and the now-empty Service directory.
+/// Idempotent: an absent leaf is success, mirroring
+/// [`remove_pod_leaf`]. Other Services' pairs and the Pod pair
+/// are untouched.
+pub fn remove_service_leaf(
+    base: &Path,
+    pod_name: &str,
+    service_name: &str,
+) -> Result<(), CertFilesError> {
+    let dir = service_cert_dir(base, pod_name, service_name)?;
+    let removed_any = remove_leaf_pair(&dir)?;
+    // Drop the Service directory itself once the pair is gone; a
+    // directory still holding foreign files is left in place
+    // rather than deleting files this module does not own.
+    match std::fs::remove_dir(&dir) {
+        Ok(()) => {
+            if let Some(parent) = dir.parent() {
+                sync_dir(parent)?;
+            }
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            if removed_any {
+                sync_dir(&dir)?;
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// Remove the `tls.crt` / `tls.key` pair and any temp residue in
+/// `dir`; returns whether anything was removed. A missing
+/// directory is success with nothing removed.
+fn remove_leaf_pair(dir: &Path) -> Result<bool, CertFilesError> {
     let mut removed_any = false;
     for name in [CERT_FILE_NAME, KEY_FILE_NAME] {
         match std::fs::remove_file(dir.join(name)) {
@@ -169,7 +287,7 @@ pub fn remove_pod_leaf(base: &Path, pod_name: &str) -> Result<(), CertFilesError
     }
     // Sweep temp residue from a crashed refresh; best effort, a
     // missing directory just means nothing was ever delivered.
-    if let Ok(entries) = std::fs::read_dir(&dir) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -178,24 +296,30 @@ pub fn remove_pod_leaf(base: &Path, pod_name: &str) -> Result<(), CertFilesError
             }
         }
     }
-    if removed_any {
-        sync_dir(&dir)?;
-    }
-    Ok(())
+    Ok(removed_any)
 }
 
-/// A Pod name must be exactly one path component: non-empty, not
-/// `.` or `..`, and free of separators and NUL, so joining it
-/// under a base directory can never escape that directory.
+/// A name must be exactly one path component: non-empty, not `.`
+/// or `..`, and free of separators and NUL, so joining it under a
+/// base directory can never escape that directory.
+fn is_single_component(name: &str) -> bool {
+    !(name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']))
+}
+
 fn validate_pod_name(pod_name: &str) -> Result<(), CertFilesError> {
-    let invalid = pod_name.is_empty()
-        || pod_name == "."
-        || pod_name == ".."
-        || pod_name.contains(['/', '\\', '\0']);
-    if invalid {
-        return Err(CertFilesError::InvalidPodName(pod_name.to_string()));
+    if is_single_component(pod_name) {
+        Ok(())
+    } else {
+        Err(CertFilesError::InvalidPodName(pod_name.to_string()))
     }
-    Ok(())
+}
+
+fn validate_service_name(service_name: &str) -> Result<(), CertFilesError> {
+    if is_single_component(service_name) {
+        Ok(())
+    } else {
+        Err(CertFilesError::InvalidServiceName(service_name.to_string()))
+    }
 }
 
 /// A unique temp path inside `dir` for target `name`: same
@@ -414,5 +538,177 @@ mod tests {
             Err(CertFilesError::EmptyInput(_))
         ));
         assert_eq!(scratch.file_names(&scratch.0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn service_write_delivers_exact_contents_owner_only_and_refreshes() {
+        let scratch = Scratch::new("service-write");
+        #[cfg(unix)]
+        let old_umask = unsafe { libc::umask(0) };
+        let result = write_service_leaf(&scratch.0, "web-0", "api", b"SVC-CERT", b"SVC-KEY");
+        #[cfg(unix)]
+        unsafe {
+            libc::umask(old_umask)
+        };
+        let dir = result.unwrap();
+
+        assert_eq!(dir, scratch.0.join("web-0").join("services").join("api"));
+        assert_eq!(dir, service_cert_dir(&scratch.0, "web-0", "api").unwrap());
+        assert_eq!(
+            std::fs::read(dir.join(CERT_FILE_NAME)).unwrap(),
+            b"SVC-CERT"
+        );
+        assert_eq!(std::fs::read(dir.join(KEY_FILE_NAME)).unwrap(), b"SVC-KEY");
+        #[cfg(unix)]
+        {
+            // A world-readable implementation fails here even
+            // under a permissive umask.
+            assert_eq!(mode_of(&dir.join(CERT_FILE_NAME)), 0o400);
+            assert_eq!(mode_of(&dir.join(KEY_FILE_NAME)), 0o400);
+        }
+        assert_eq!(scratch.file_names(&dir), [CERT_FILE_NAME, KEY_FILE_NAME]);
+
+        // Refresh replaces both files, still owner-only, no temps.
+        let dir2 =
+            write_service_leaf(&scratch.0, "web-0", "api", b"SVC-CERT-2", b"SVC-KEY-2").unwrap();
+        assert_eq!(dir, dir2);
+        assert_eq!(
+            std::fs::read(dir.join(CERT_FILE_NAME)).unwrap(),
+            b"SVC-CERT-2"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(KEY_FILE_NAME)).unwrap(),
+            b"SVC-KEY-2"
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(mode_of(&dir.join(CERT_FILE_NAME)), 0o400);
+            assert_eq!(mode_of(&dir.join(KEY_FILE_NAME)), 0o400);
+        }
+        assert_eq!(scratch.file_names(&dir), [CERT_FILE_NAME, KEY_FILE_NAME]);
+    }
+
+    #[test]
+    fn service_failed_refresh_leaves_previous_pair_untouched() {
+        let scratch = Scratch::new("service-error");
+        let dir = write_service_leaf(&scratch.0, "web-0", "api", b"CERT-1", b"KEY-1").unwrap();
+
+        // A failure before the renames (empty key refused up
+        // front) leaves the previous pair byte-for-byte intact
+        // and stages no temp files.
+        assert!(matches!(
+            write_service_leaf(&scratch.0, "web-0", "api", b"CERT-2", b""),
+            Err(CertFilesError::EmptyInput(_))
+        ));
+        assert_eq!(std::fs::read(dir.join(CERT_FILE_NAME)).unwrap(), b"CERT-1");
+        assert_eq!(std::fs::read(dir.join(KEY_FILE_NAME)).unwrap(), b"KEY-1");
+        assert_eq!(scratch.file_names(&dir), [CERT_FILE_NAME, KEY_FILE_NAME]);
+
+        // A failure at the first rename (tls.crt blocked by a
+        // directory) must not swap the key on its own: the old
+        // key stays, and no temp residue is left behind. A
+        // write-in-place implementation would have replaced the
+        // key (or truncated it) before failing.
+        std::fs::remove_file(dir.join(CERT_FILE_NAME)).unwrap();
+        std::fs::create_dir(dir.join(CERT_FILE_NAME)).unwrap();
+        assert!(matches!(
+            write_service_leaf(&scratch.0, "web-0", "api", b"CERT-2", b"KEY-2"),
+            Err(CertFilesError::Io(_))
+        ));
+        assert_eq!(std::fs::read(dir.join(KEY_FILE_NAME)).unwrap(), b"KEY-1");
+        assert_eq!(scratch.file_names(&dir), [CERT_FILE_NAME, KEY_FILE_NAME]);
+    }
+
+    #[test]
+    fn escaping_pod_or_service_names_are_refused_and_write_nothing() {
+        let scratch = Scratch::new("service-escape");
+        for name in ["", ".", "..", "../outside", "a/b", "a\\b", "/abs"] {
+            assert!(
+                matches!(
+                    write_service_leaf(&scratch.0, name, "api", b"CERT", b"KEY"),
+                    Err(CertFilesError::InvalidPodName(_))
+                ),
+                "pod {name:?} must be refused"
+            );
+            assert!(
+                matches!(
+                    write_service_leaf(&scratch.0, "web-0", name, b"CERT", b"KEY"),
+                    Err(CertFilesError::InvalidServiceName(_))
+                ),
+                "service {name:?} must be refused"
+            );
+            assert!(
+                matches!(
+                    remove_service_leaf(&scratch.0, "web-0", name),
+                    Err(CertFilesError::InvalidServiceName(_))
+                ),
+                "service {name:?} must be refused"
+            );
+            assert!(
+                matches!(
+                    service_cert_dir(&scratch.0, "web-0", name),
+                    Err(CertFilesError::InvalidServiceName(_))
+                ),
+                "service {name:?} must be refused"
+            );
+        }
+        assert_eq!(scratch.file_names(&scratch.0), Vec::<String>::new());
+        assert!(!scratch.0.parent().unwrap().join("outside").exists());
+    }
+
+    #[test]
+    fn service_remove_deletes_pair_and_dir_and_is_idempotent() {
+        let scratch = Scratch::new("service-remove");
+        // Removing before anything was delivered succeeds.
+        remove_service_leaf(&scratch.0, "web-0", "api").unwrap();
+
+        let dir = write_service_leaf(&scratch.0, "web-0", "api", b"CERT", b"KEY").unwrap();
+        let other = write_service_leaf(&scratch.0, "web-0", "db", b"CERT", b"KEY").unwrap();
+        std::fs::write(dir.join(".tls.key.tmp-123-0"), b"KEY").unwrap();
+
+        remove_service_leaf(&scratch.0, "web-0", "api").unwrap();
+        assert!(!dir.exists(), "empty Service directory is removed");
+        // The other Service's pair is untouched.
+        assert_eq!(std::fs::read(other.join(KEY_FILE_NAME)).unwrap(), b"KEY");
+        // A second remove succeeds.
+        remove_service_leaf(&scratch.0, "web-0", "api").unwrap();
+    }
+
+    #[test]
+    fn pod_remove_clears_nested_service_pairs() {
+        let scratch = Scratch::new("pod-remove-services");
+        let pod_dir = write_pod_leaf(&scratch.0, "web-0", b"POD-CERT", b"POD-KEY").unwrap();
+        write_service_leaf(&scratch.0, "web-0", "api", b"CERT", b"KEY").unwrap();
+        write_service_leaf(&scratch.0, "web-0", "db", b"CERT", b"KEY").unwrap();
+
+        remove_pod_leaf(&scratch.0, "web-0").unwrap();
+        // No Service key material survives Pod removal.
+        assert_eq!(scratch.file_names(&pod_dir), Vec::<String>::new());
+        // Idempotent, and a Pod with no Service leaves still works.
+        remove_pod_leaf(&scratch.0, "web-0").unwrap();
+        write_pod_leaf(&scratch.0, "web-1", b"CERT", b"KEY").unwrap();
+        remove_pod_leaf(&scratch.0, "web-1").unwrap();
+        assert_eq!(
+            scratch.file_names(&scratch.0.join("web-1")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pod_remove_does_not_follow_a_services_symlink() {
+        let scratch = Scratch::new("services-symlink");
+        let outside = Scratch::new("services-symlink-outside");
+        std::fs::write(outside.0.join("keep.txt"), b"keep").unwrap();
+        let pod_dir = write_pod_leaf(&scratch.0, "web-0", b"CERT", b"KEY").unwrap();
+        std::os::unix::fs::symlink(&outside.0, pod_dir.join(SERVICES_DIR_NAME)).unwrap();
+
+        remove_pod_leaf(&scratch.0, "web-0").unwrap();
+        assert_eq!(
+            std::fs::read(outside.0.join("keep.txt")).unwrap(),
+            b"keep",
+            "the symlink target must not be deleted"
+        );
+        assert_eq!(scratch.file_names(&pod_dir), Vec::<String>::new());
     }
 }
