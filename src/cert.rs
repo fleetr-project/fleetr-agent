@@ -1,39 +1,51 @@
-//! Pod certificate lifecycle planning: when to request or renew a Pod leaf
-//! certificate through the Pod CSR endpoint (fleetr-api#153).
+//! Certificate lifecycle planning: when to request or renew a Pod leaf
+//! certificate through the Pod CSR endpoint (fleetr-api#153), and when to
+//! request or renew a Service leaf through the Service CSR endpoint
+//! (fleetr-api#159).
 //!
 //! Like [`crate::lease::LeaseRenewer`] and [`crate::backoff::RestartTracker`]
 //! this is pure sans-IO: the caller supplies the logical time (`now_ms`) and
-//! the set of Pods assigned to this Node, and gets back the set of Pods to
-//! request a CSR for now. Nothing here generates keys or CSRs, talks to the
-//! API server, or stores leaves; the agent shell (a follow-up) does that and
-//! reports each attempt's outcome back through
-//! [`PodCertPlanner::record_success`] / [`PodCertPlanner::record_failure`].
+//! the set of Pods assigned to this Node (or the (Service, endpoint Pod
+//! incarnation) pairs those Pods are endpoints for), and gets back the set
+//! to request a CSR for now. Nothing here generates keys or CSRs, talks to
+//! the API server, or stores leaves; the agent shell (a follow-up) does that
+//! and reports each attempt's outcome back through `record_success` /
+//! `record_failure`.
+//!
+//! Both planners share one core generalized over the key, so the rules
+//! below apply identically to [`PodCertPlanner`] (keyed by [`PodKey`]) and
+//! [`ServiceCertPlanner`] (keyed by [`ServiceKey`]). The same Pod
+//! incarnation can be an endpoint for several Services; each
+//! (Service, incarnation) pair is tracked independently, because each
+//! needs its own `svc.<name>` leaf.
 //!
 //! # Rules
 //!
-//! - A Pod with no leaf is requested immediately.
-//! - A Pod whose leaf is expired, or whose remaining validity has dropped to
-//!   the configured fraction of its total validity (one third by default),
-//!   is renewed. The boundary is inclusive: remaining validity exactly at
-//!   the fraction renews, one millisecond above it does not.
-//! - After a failed request the Pod backs off exponentially: the delay after
-//!   the n-th consecutive failure is `base_ms << (n - 1)`, capped at
+//! - A key with no leaf is requested immediately.
+//! - A key whose leaf is expired, or whose remaining validity has dropped
+//!   to the configured fraction of its total validity (one third by
+//!   default, so a one-hour Service leaf renews at two thirds of its
+//!   life), is renewed. The boundary is inclusive: remaining validity
+//!   exactly at the fraction renews, one millisecond above it does not.
+//! - After a failed request the key backs off exponentially: the delay
+//!   after the n-th consecutive failure is `base_ms << (n - 1)`, capped at
 //!   `cap_ms`, with no jitter, so the schedule is deterministic. A request
-//!   is due again at `failed_at + delay` (inclusive), and only if the Pod
+//!   is due again at `failed_at + delay` (inclusive), and only if the key
 //!   still needs a certificate then.
 //! - A successful request resets the failure streak, so the next failure
-//!   waits `base_ms` again. The caller is expected to feed the new leaf back
-//!   in as the Pod's input; `record_success` itself only clears backoff.
-//! - A Pod that leaves the assigned set drops all planner state: if it is
-//!   assigned again later it starts fresh, with no inherited backoff.
+//!   waits `base_ms` again. The caller is expected to feed the new leaf
+//!   back in as the key's input; `record_success` itself only clears
+//!   backoff.
+//! - A key that leaves the assigned set drops all planner state: if it
+//!   enters again later it starts fresh, with no inherited backoff.
 //!
-//! [`PodCertPlanner::plan`] tracks in-flight requests itself: a Pod it
-//! returns is marked in flight and is not returned again until
-//! `record_success` / `record_failure` reports the outcome, or the
-//! configured in-flight timeout expires with no outcome recorded (a lost
-//! outcome must not wedge renewal forever). On expiry the Pod is returned
-//! again and the timeout restarts from that re-request. The caller must
-//! still record every attempt it makes; the timeout is only a backstop.
+//! `plan` tracks in-flight requests itself: a key it returns is marked in
+//! flight and is not returned again until `record_success` /
+//! `record_failure` reports the outcome, or the configured in-flight
+//! timeout expires with no outcome recorded (a lost outcome must not wedge
+//! renewal forever). On expiry the key is returned again and the timeout
+//! restarts from that re-request. The caller must still record every
+//! attempt it makes; the timeout is only a backstop.
 //!
 //! Hypothesis (RULES.md #7): renewing at one third of total validity leaves
 //! enough slack for the backoff schedule above (10 s doubling to a 5 min
@@ -44,9 +56,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Planner constants.
+/// Planner constants, shared by the Pod and Service planners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PodCertConfig {
+pub struct CertPlannerConfig {
     /// Renew when the remaining validity is at most
     /// `renew_remaining_num / renew_remaining_den` of the total validity.
     pub renew_remaining_num: u64,
@@ -55,16 +67,16 @@ pub struct PodCertConfig {
     pub backoff_base_ms: u64,
     /// The backoff delay never grows beyond this.
     pub backoff_cap_ms: u64,
-    /// How long a returned Pod stays in flight with no outcome recorded
+    /// How long a returned key stays in flight with no outcome recorded
     /// before `plan` returns it again. Defaults to the backoff cap: a
     /// request that has produced no outcome for as long as the longest
     /// failure backoff is treated as lost.
     pub in_flight_timeout_ms: u64,
 }
 
-impl Default for PodCertConfig {
+impl Default for CertPlannerConfig {
     fn default() -> Self {
-        PodCertConfig {
+        CertPlannerConfig {
             renew_remaining_num: 1,
             renew_remaining_den: 3,
             // The same schedule as the container-restart backoff defaults.
@@ -75,6 +87,12 @@ impl Default for PodCertConfig {
     }
 }
 
+/// The Pod planner's config (see [`CertPlannerConfig`]).
+pub type PodCertConfig = CertPlannerConfig;
+
+/// The Service planner's config (see [`CertPlannerConfig`]).
+pub type ServiceCertConfig = CertPlannerConfig;
+
 /// Identity of one Pod incarnation: the Pod name plus its server-assigned
 /// `metadata.uid`, as in [`crate::sync::ContainerKey`]. A Pod deleted and
 /// recreated under the same name has a different uid and gets fresh state.
@@ -84,7 +102,17 @@ pub struct PodKey {
     pub uid: String,
 }
 
-/// Validity window of the leaf a Pod currently holds, in the caller's
+/// Identity of one Service leaf obligation: the Service name plus the
+/// endpoint Pod incarnation that needs the `svc.<name>` leaf. The same
+/// incarnation endpointing two Services is two keys with independent
+/// state; a recreated endpoint Pod (new uid) starts fresh.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServiceKey {
+    pub service: String,
+    pub pod: PodKey,
+}
+
+/// Validity window of the leaf a key currently holds, in the caller's
 /// logical milliseconds. Both ends are needed: the renewal rule is a
 /// fraction of the total validity, not a fixed lead time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,13 +121,20 @@ pub struct LeafValidity {
     pub expires_at_ms: u64,
 }
 
-/// One assigned Pod as the planner sees it.
+/// One assigned key as a planner sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PodCertInput {
-    pub key: PodKey,
-    /// The leaf the Pod currently holds, or `None` if it has none yet.
+pub struct CertInput<K> {
+    pub key: K,
+    /// The leaf the key currently holds, or `None` if it has none yet.
     pub leaf: Option<LeafValidity>,
 }
+
+/// One assigned Pod as [`PodCertPlanner`] sees it.
+pub type PodCertInput = CertInput<PodKey>;
+
+/// One (Service, endpoint incarnation) pair as [`ServiceCertPlanner`]
+/// sees it.
+pub type ServiceCertInput = CertInput<ServiceKey>;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Entry {
@@ -111,42 +146,42 @@ struct Entry {
     in_flight_since_ms: Option<u64>,
 }
 
-/// Decides which assigned Pods need a CSR requested now. In-memory only: an
-/// agent restart starts from a clean slate, which is safe because a Pod
+/// The shared planner core, generalized over the key. In-memory only: an
+/// agent restart starts from a clean slate, which is safe because a key
 /// with no recorded leaf is simply requested again.
-#[derive(Debug, Default)]
-pub struct PodCertPlanner {
-    cfg: PodCertConfig,
-    entries: BTreeMap<PodKey, Entry>,
+#[derive(Debug)]
+struct Planner<K> {
+    cfg: CertPlannerConfig,
+    entries: BTreeMap<K, Entry>,
 }
 
-impl PodCertPlanner {
+impl<K: Clone + Ord> Planner<K> {
     /// A planner with `cfg`, clamped so the renewal fraction lies in
     /// `0..=1`, the backoff base is at least 1 ms, the backoff cap
     /// never undercuts the base (a zero base or cap would retry in a
     /// hot loop), and the in-flight timeout is at least 1 ms (a zero
     /// timeout would defeat the in-flight mark entirely).
-    pub fn new(mut cfg: PodCertConfig) -> Self {
+    fn new(mut cfg: CertPlannerConfig) -> Self {
         cfg.renew_remaining_den = cfg.renew_remaining_den.max(1);
         cfg.renew_remaining_num = cfg.renew_remaining_num.min(cfg.renew_remaining_den);
         cfg.backoff_base_ms = cfg.backoff_base_ms.max(1);
         cfg.backoff_cap_ms = cfg.backoff_cap_ms.max(cfg.backoff_base_ms);
         cfg.in_flight_timeout_ms = cfg.in_flight_timeout_ms.max(1);
-        PodCertPlanner {
+        Planner {
             cfg,
             entries: BTreeMap::new(),
         }
     }
 
-    /// The Pods to request a CSR for at `now_ms`, given the Pods currently
-    /// assigned to this Node. State for Pods absent from `assigned` is
-    /// dropped. Duplicate keys in `assigned` are reported at most once;
-    /// the first occurrence decides. Every returned Pod is marked in
-    /// flight at `now_ms` and withheld from later calls until an outcome
-    /// is recorded or the in-flight timeout expires (inclusive: due again
-    /// at `returned_at + in_flight_timeout_ms`).
-    pub fn plan(&mut self, now_ms: u64, assigned: &[PodCertInput]) -> BTreeSet<PodKey> {
-        let present: BTreeSet<&PodKey> = assigned.iter().map(|i| &i.key).collect();
+    /// The keys to request a CSR for at `now_ms`, given the keys
+    /// currently assigned to this Node. State for keys absent from
+    /// `assigned` is dropped. Duplicate keys in `assigned` are reported
+    /// at most once; the first occurrence decides. Every returned key is
+    /// marked in flight at `now_ms` and withheld from later calls until
+    /// an outcome is recorded or the in-flight timeout expires
+    /// (inclusive: due again at `returned_at + in_flight_timeout_ms`).
+    fn plan(&mut self, now_ms: u64, assigned: &[CertInput<K>]) -> BTreeSet<K> {
+        let present: BTreeSet<&K> = assigned.iter().map(|i| &i.key).collect();
         self.entries.retain(|key, _| present.contains(key));
         let mut due = BTreeSet::new();
         let mut seen = BTreeSet::new();
@@ -170,13 +205,13 @@ impl PodCertPlanner {
 
     /// Record a CSR request the API server accepted for `key`. Resets the
     /// failure streak and clears any pending backoff.
-    pub fn record_success(&mut self, key: &PodKey) {
+    fn record_success(&mut self, key: &K) {
         self.entries.remove(key);
     }
 
     /// Record a failed CSR request for `key`, attempted at `at_ms`. Arms
     /// the exponential backoff described in the module docs.
-    pub fn record_failure(&mut self, key: &PodKey, at_ms: u64) {
+    fn record_failure(&mut self, key: &K, at_ms: u64) {
         let entry = self.entries.entry(key.clone()).or_default();
         entry.in_flight_since_ms = None;
         entry.failures = entry.failures.saturating_add(1);
@@ -190,13 +225,13 @@ impl PodCertPlanner {
     }
 
     /// Consecutive failures recorded for `key` (0 if none or unknown).
-    pub fn failures(&self, key: &PodKey) -> u32 {
+    fn failures(&self, key: &K) -> u32 {
         self.entries.get(key).map_or(0, |e| e.failures)
     }
 
     /// Earliest time the next request for `key` may be made, if it is in
     /// backoff.
-    pub fn retry_at_ms(&self, key: &PodKey) -> Option<u64> {
+    fn retry_at_ms(&self, key: &K) -> Option<u64> {
         self.entries.get(key).and_then(|e| e.retry_at_ms)
     }
 
@@ -218,19 +253,111 @@ impl PodCertPlanner {
 
     /// When `plan` last returned `key` with no outcome recorded since,
     /// if a request for it is in flight.
-    pub fn in_flight_since_ms(&self, key: &PodKey) -> Option<u64> {
+    fn in_flight_since_ms(&self, key: &K) -> Option<u64> {
         self.entries.get(key).and_then(|e| e.in_flight_since_ms)
     }
 
-    fn backoff_elapsed(&self, now_ms: u64, key: &PodKey) -> bool {
+    fn backoff_elapsed(&self, now_ms: u64, key: &K) -> bool {
         self.retry_at_ms(key).is_none_or(|t| now_ms >= t)
     }
 
-    fn in_flight(&self, now_ms: u64, key: &PodKey) -> bool {
+    fn in_flight(&self, now_ms: u64, key: &K) -> bool {
         self.in_flight_since_ms(key)
             .is_some_and(|t| now_ms < t.saturating_add(self.cfg.in_flight_timeout_ms))
     }
 }
+
+/// Defines a public planner wrapper over the shared core, so the Pod and
+/// Service planners expose the same API without duplicating the logic.
+macro_rules! cert_planner {
+    ($name:ident, $key:ty, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug)]
+        pub struct $name {
+            inner: Planner<$key>,
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new(CertPlannerConfig::default())
+            }
+        }
+
+        impl $name {
+            /// A planner with `cfg`, clamped as described for
+            /// [`CertPlannerConfig`]: the renewal fraction lies in
+            /// `0..=1`, the backoff base is at least 1 ms, the backoff
+            /// cap never undercuts the base, and the in-flight timeout
+            /// is at least 1 ms.
+            pub fn new(cfg: CertPlannerConfig) -> Self {
+                $name {
+                    inner: Planner::new(cfg),
+                }
+            }
+
+            /// The keys to request a CSR for at `now_ms`, given the keys
+            /// currently assigned to this Node. State for absent keys is
+            /// dropped, duplicates are reported at most once, and every
+            /// returned key is marked in flight and withheld until an
+            /// outcome is recorded or the in-flight timeout expires
+            /// (inclusive; see the module docs).
+            pub fn plan(&mut self, now_ms: u64, assigned: &[CertInput<$key>]) -> BTreeSet<$key> {
+                self.inner.plan(now_ms, assigned)
+            }
+
+            /// Record a CSR request the API server accepted for `key`.
+            /// Resets the failure streak and clears any pending backoff.
+            pub fn record_success(&mut self, key: &$key) {
+                self.inner.record_success(key)
+            }
+
+            /// Record a failed CSR request for `key`, attempted at
+            /// `at_ms`. Arms the exponential backoff described in the
+            /// module docs.
+            pub fn record_failure(&mut self, key: &$key, at_ms: u64) {
+                self.inner.record_failure(key, at_ms)
+            }
+
+            /// Consecutive failures recorded for `key` (0 if none or
+            /// unknown).
+            pub fn failures(&self, key: &$key) -> u32 {
+                self.inner.failures(key)
+            }
+
+            /// Earliest time the next request for `key` may be made, if
+            /// it is in backoff.
+            pub fn retry_at_ms(&self, key: &$key) -> Option<u64> {
+                self.inner.retry_at_ms(key)
+            }
+
+            /// When `plan` last returned `key` with no outcome recorded
+            /// since, if a request for it is in flight.
+            pub fn in_flight_since_ms(&self, key: &$key) -> Option<u64> {
+                self.inner.in_flight_since_ms(key)
+            }
+        }
+    };
+}
+
+cert_planner!(
+    PodCertPlanner,
+    PodKey,
+    "Decides which assigned Pods need a Pod CSR requested now, through \
+     the Pod CSR endpoint (fleetr-api#153). In-memory only: an agent \
+     restart starts from a clean slate, which is safe because a Pod \
+     with no recorded leaf is simply requested again."
+);
+
+cert_planner!(
+    ServiceCertPlanner,
+    ServiceKey,
+    "Decides which (Service, endpoint Pod incarnation) pairs need a \
+     Service CSR requested now, through the Service CSR endpoint \
+     (fleetr-api#159). The caller supplies the pairs this Node's Pods \
+     are endpoints for; a pair that leaves that set (Service deleted, \
+     Pod no longer an endpoint, Pod departed) drops its state. \
+     In-memory only, like [`PodCertPlanner`]."
+);
 
 #[cfg(test)]
 mod tests {
@@ -480,5 +607,154 @@ mod tests {
         assert!(p.plan(1_000, &assigned).is_empty());
         assert!(p.plan(1_099, &assigned).is_empty());
         assert_eq!(p.plan(1_100, &assigned), BTreeSet::from([key("web")]));
+    }
+
+    fn skey(service: &str, pod: &str) -> ServiceKey {
+        ServiceKey {
+            service: service.into(),
+            pod: key(pod),
+        }
+    }
+
+    fn sinput(service: &str, pod: &str, leaf: Option<LeafValidity>) -> ServiceCertInput {
+        ServiceCertInput {
+            key: skey(service, pod),
+            leaf,
+        }
+    }
+
+    fn service_planner() -> ServiceCertPlanner {
+        ServiceCertPlanner::new(ServiceCertConfig {
+            renew_remaining_num: 1,
+            renew_remaining_den: 3,
+            backoff_base_ms: 100,
+            backoff_cap_ms: 250,
+            in_flight_timeout_ms: 100,
+        })
+    }
+
+    #[test]
+    fn service_no_leaf_requests_immediately_and_stays_in_flight() {
+        let mut p = service_planner();
+        let assigned = [
+            sinput("web", "web-0", None),
+            sinput("api", "api-0", leaf(0, 300)),
+        ];
+        assert_eq!(p.plan(0, &assigned), BTreeSet::from([skey("web", "web-0")]));
+        // Not re-planned while in flight, until the timeout expires.
+        assert!(p.plan(99, &assigned).is_empty());
+        assert_eq!(
+            p.plan(100, &assigned),
+            BTreeSet::from([skey("web", "web-0")]),
+            "no outcome within the in-flight timeout: request again"
+        );
+        assert_eq!(p.in_flight_since_ms(&skey("web", "web-0")), Some(100));
+    }
+
+    #[test]
+    fn service_renewal_boundary_is_exact() {
+        let mut p = service_planner();
+        // One-hour leaf (3_600_000 ms): renewal at one third remaining,
+        // i.e. at two thirds of its life, t = 2_400_000.
+        let assigned = [sinput("web", "web-0", leaf(0, 3_600_000))];
+        assert!(
+            p.plan(2_399_999, &assigned).is_empty(),
+            "1 ms above the boundary: healthy"
+        );
+        assert_eq!(
+            p.plan(2_400_000, &assigned),
+            BTreeSet::from([skey("web", "web-0")]),
+            "exactly at the boundary: renew"
+        );
+    }
+
+    #[test]
+    fn service_failures_back_off_double_cap_and_reset_on_success() {
+        let mut p = service_planner();
+        let assigned = [sinput("web", "web-0", None)];
+        assert_eq!(p.plan(0, &assigned), BTreeSet::from([skey("web", "web-0")]));
+        // base 100, cap 250: delays 100, 200, 250, 250, ...
+        let mut at = 0;
+        for delay in [100, 200, 250, 250] {
+            p.record_failure(&skey("web", "web-0"), at);
+            assert_eq!(p.retry_at_ms(&skey("web", "web-0")), Some(at + delay));
+            assert!(p.plan(at + delay - 1, &assigned).is_empty());
+            assert_eq!(
+                p.plan(at + delay, &assigned),
+                BTreeSet::from([skey("web", "web-0")])
+            );
+            at += delay;
+        }
+        assert_eq!(p.failures(&skey("web", "web-0")), 4);
+        // Success resets the streak: the next failure waits the base
+        // delay again, not the capped one.
+        p.record_success(&skey("web", "web-0"));
+        assert_eq!(p.failures(&skey("web", "web-0")), 0);
+        p.record_failure(&skey("web", "web-0"), at);
+        assert_eq!(p.retry_at_ms(&skey("web", "web-0")), Some(at + 100));
+    }
+
+    #[test]
+    fn service_pair_leaving_and_reentering_starts_fresh() {
+        let mut p = service_planner();
+        let assigned = [sinput("web", "web-0", None)];
+        p.record_failure(&skey("web", "web-0"), 0);
+        assert!(p.plan(50, &assigned).is_empty(), "in backoff");
+        // The pair leaves the endpoint set (Service deleted or Pod no
+        // longer an endpoint), then re-enters: fresh state, due at once
+        // instead of waiting out the old backoff.
+        assert!(p.plan(50, &[]).is_empty());
+        assert_eq!(p.failures(&skey("web", "web-0")), 0);
+        assert_eq!(
+            p.plan(50, &assigned),
+            BTreeSet::from([skey("web", "web-0")])
+        );
+    }
+
+    #[test]
+    fn two_services_for_one_incarnation_are_independent() {
+        let mut p = service_planner();
+        // The same Pod incarnation endpoints both Services.
+        let assigned = [
+            sinput("web", "shared-0", None),
+            sinput("api", "shared-0", None),
+        ];
+        assert_eq!(
+            p.plan(0, &assigned),
+            BTreeSet::from([skey("web", "shared-0"), skey("api", "shared-0")])
+        );
+        // A failure (and its backoff) for one Service neither withholds
+        // nor re-plans the other, which is still in flight.
+        p.record_failure(&skey("web", "shared-0"), 0);
+        assert!(p.plan(50, &assigned).is_empty());
+        assert_eq!(p.failures(&skey("web", "shared-0")), 1);
+        assert_eq!(p.failures(&skey("api", "shared-0")), 0);
+        // At t=100 the web backoff and the api in-flight timeout both
+        // expire; each pair is due on its own schedule.
+        assert_eq!(
+            p.plan(100, &assigned),
+            BTreeSet::from([skey("web", "shared-0"), skey("api", "shared-0")])
+        );
+        // Success for one does not clear the other's in-flight mark.
+        p.record_success(&skey("web", "shared-0"));
+        assert_eq!(
+            p.plan(101, &assigned),
+            BTreeSet::from([skey("web", "shared-0")]),
+            "web due again (no leaf fed back); api still in flight"
+        );
+        // The same Service on a different incarnation is independent too:
+        // a recreated endpoint Pod does not inherit web's state.
+        let recreated = ServiceCertInput {
+            key: ServiceKey {
+                service: "web".into(),
+                pod: PodKey {
+                    pod: "shared-0".into(),
+                    uid: "uid-new".into(),
+                },
+            },
+            leaf: None,
+        };
+        let want = BTreeSet::from([recreated.key.clone()]);
+        assert_eq!(p.plan(102, std::slice::from_ref(&recreated)), want);
     }
 }
